@@ -1,0 +1,6 @@
+; Copy this file to platformio.local.ini for local machine settings.
+; Keep platformio.local.ini out of Git.
+
+[env:esp32s3zero]
+upload_port = COM18
+monitor_port = COM18
