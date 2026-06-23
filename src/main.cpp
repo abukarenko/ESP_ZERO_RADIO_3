@@ -7,6 +7,7 @@
 #include <WiFiClientSecure.h>
 #include <LittleFS.h>
 #include <Preferences.h>
+#include <SD.h>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -56,6 +57,7 @@ const uint8_t OLED_LINE_Y[] = {0, 18, 27, 36};
 #define VS1053_RST 4
 #define VS1053_XDCS 6
 #define VS1053_DREQ 5
+#define SD_CS 13
 
 Adafruit_VS1053 musicPlayer(VS1053_RST, VS1053_XCS, VS1053_XDCS, VS1053_DREQ);
 
@@ -104,6 +106,7 @@ char icyMetaBuffer[META_BUFFER_LEN] = {};
 uint16_t icyMetaBytesExpected = 0;
 uint16_t icyMetaBytesRead = 0;
 bool icyReadingMetadata = false;
+bool sdMounted = false;
 
 char serialLine[SERIAL_LINE_LEN];
 size_t serialLineLength = 0;
@@ -610,6 +613,7 @@ void printHelp() {
   Serial.println("  help");
   Serial.println("  info");
   Serial.println("  meta");
+  Serial.println("  sd  (show microSD status and root files)");
   Serial.println("  set <1..64> <station name> : <http(s)://url>");
   Serial.println("      (the reverse URL : name order also works)");
   Serial.println("  play [1..64]");
@@ -642,6 +646,7 @@ void printInfo() {
   Serial.printf("https=%s\r\n", streamUsesHttps ? "yes" : "no");
   Serial.printf("icy_metaint=%lu\r\n", static_cast<unsigned long>(icyMetaInterval));
   Serial.printf("meta=%s\r\n", currentMetaTitle[0] ? currentMetaTitle : "<none>");
+  Serial.printf("sd=%s\r\n", sdMounted ? "mounted" : "not_mounted");
 }
 
 void printStations() {
@@ -656,6 +661,71 @@ void printFreeStationSlots() {
     if (station.url[0] == '\0') ++freeSlots;
   }
   Serial.printf("Free station slots: %u/%u\r\n", static_cast<unsigned>(freeSlots), STATION_COUNT);
+}
+
+const char *sdCardTypeName(uint8_t cardType) {
+  switch (cardType) {
+    case CARD_MMC: return "MMC";
+    case CARD_SD: return "SDSC";
+    case CARD_SDHC: return "SDHC/SDXC";
+    default: return "UNKNOWN";
+  }
+}
+
+bool mountSDCard() {
+  if (sdMounted) return true;
+  sdMounted = SD.begin(SD_CS, SPI);
+  return sdMounted;
+}
+
+void printSDRootFiles() {
+  File root = SD.open("/");
+  if (!root) {
+    Serial.println("sd_root=open_failed");
+    return;
+  }
+  if (!root.isDirectory()) {
+    Serial.println("sd_root=not_directory");
+    root.close();
+    return;
+  }
+
+  size_t count = 0;
+  for (File file = root.openNextFile(); file; file = root.openNextFile()) {
+    Serial.printf("  %s%s", file.name(), file.isDirectory() ? "/" : "");
+    if (!file.isDirectory()) Serial.printf("  %lu bytes", static_cast<unsigned long>(file.size()));
+    Serial.print("\r\n");
+    file.close();
+    ++count;
+    if (count >= 32) {
+      Serial.println("  ...");
+      break;
+    }
+  }
+  if (count == 0) Serial.println("  <empty>");
+  root.close();
+}
+
+void printSDInfo() {
+  if (!mountSDCard()) {
+    Serial.printf("sd=not_mounted\r\n");
+    Serial.printf("sd_cs=GPIO%u\r\n", SD_CS);
+    Serial.println("Check microSD card, 3.3V power, common GND, SPI pins, and CS wire.");
+    return;
+  }
+
+  const uint8_t cardType = SD.cardType();
+  if (cardType == CARD_NONE) {
+    Serial.println("sd=no_card");
+    return;
+  }
+
+  Serial.println("sd=mounted");
+  Serial.printf("sd_cs=GPIO%u\r\n", SD_CS);
+  Serial.printf("sd_type=%s\r\n", sdCardTypeName(cardType));
+  Serial.printf("sd_size_mb=%llu\r\n", static_cast<unsigned long long>(SD.cardSize() / (1024ULL * 1024ULL)));
+  Serial.println("sd_root:");
+  printSDRootFiles();
 }
 
 bool setLevelCommand(const String &command, const char *name, uint8_t &level) {
@@ -790,6 +860,7 @@ void processCommand(char *line) {
   if (command == "help") { printHelp(); return; }
   if (command == "info") { printInfo(); return; }
   if (command == "meta") { printMeta(); return; }
+  if (command == "sd") { printSDInfo(); return; }
   if (command == "set") { printFreeStationSlots(); return; }
   if (command == "stations") { printStations(); return; }
   if (processWiFiCommand(line, command)) return;
@@ -883,6 +954,8 @@ void setup() {
   }
 
   SPI.begin(VS1053_SCK, VS1053_MISO, VS1053_MOSI);
+  pinMode(SD_CS, OUTPUT);
+  digitalWrite(SD_CS, HIGH);
   if (!musicPlayer.begin()) {
     Serial.println("VS1053 not found");
     displayStatus("VS1053 ERROR", "Not found");
@@ -905,6 +978,11 @@ void setup() {
     memset(stations, 0, sizeof(stations));
     setDefaultStation();
     Serial.println("Using default station list");
+  }
+  if (mountSDCard()) {
+    Serial.println("microSD mounted");
+  } else {
+    Serial.println("microSD not mounted");
   }
   applyAudioSettings();
   printHelp();

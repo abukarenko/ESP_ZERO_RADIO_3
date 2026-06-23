@@ -32,6 +32,9 @@
 | VS1053 | XDCS | GPIO6 |
 | VS1053 | DREQ | GPIO5 |
 | VS1053 | RST | GPIO4 |
+| microSD на плате VS1053 | CS | GPIO13 |
+
+microSD использует ту же SPI-шину, что и VS1053: `MISO GPIO10`, `MOSI GPIO11`, `SCK GPIO12`. Отдельно нужно подключить только `CS` microSD к `GPIO13`, плюс питание `3.3V` и общий `GND`.
 
 ## Wi-Fi
 
@@ -131,10 +134,19 @@ meta=Artist - Song
 help
 info
 meta
+sd
 wifi
 stations
 set
 ```
+
+microSD:
+
+```text
+sd
+```
+
+Команда показывает, смонтировалась ли карта, её тип, размер и до 32 файлов из корня карты.
 
 Станции, 64 слота:
 
