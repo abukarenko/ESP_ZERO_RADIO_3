@@ -46,6 +46,8 @@ uint8_t activeWifiSlot = 0;
 
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 
+const uint8_t OLED_LINE_Y[] = {0, 12, 24, 36};
+
 // ---------- VS1053 ----------
 #define VS1053_MISO 10
 #define VS1053_MOSI 11
@@ -184,13 +186,13 @@ void displayStatus(const char *line1, const char *line2 = "", const char *line3 
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
   display.setTextSize(1);
-  display.setCursor(0, 0);
+  display.setCursor(0, OLED_LINE_Y[0]);
   display.println("ESP ZERO RADIO 3");
-  display.setCursor(0, 18);
+  display.setCursor(0, OLED_LINE_Y[1]);
   display.println(line1);
-  display.setCursor(0, 34);
+  display.setCursor(0, OLED_LINE_Y[2]);
   display.println(line2);
-  display.setCursor(0, 50);
+  display.setCursor(0, OLED_LINE_Y[3]);
   display.println(line3);
   display.display();
 }
