@@ -46,7 +46,7 @@ uint8_t activeWifiSlot = 0;
 
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 
-const uint8_t OLED_LINE_Y[] = {0, 12, 24, 36};
+const uint8_t OLED_LINE_Y[] = {0, 18, 27, 36};
 
 // ---------- VS1053 ----------
 #define VS1053_MISO 10
