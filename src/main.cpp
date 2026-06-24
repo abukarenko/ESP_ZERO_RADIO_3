@@ -34,6 +34,7 @@
 constexpr uint8_t WIFI_SLOT_COUNT = 3;
 
 Preferences wifiPrefs;
+Preferences radioPrefs;
 String wifiSsids[WIFI_SLOT_COUNT];
 String wifiPasses[WIFI_SLOT_COUNT];
 uint8_t activeWifiSlot = 0;
@@ -65,7 +66,7 @@ Adafruit_VS1053 musicPlayer(VS1053_RST, VS1053_XCS, VS1053_XDCS, VS1053_DREQ);
 constexpr size_t STATION_COUNT = 64;
 constexpr size_t STATION_URL_LEN = 192;
 constexpr size_t STATION_NAME_LEN = 49;
-constexpr size_t AUDIO_BUFFER_SIZE = 49152;
+constexpr size_t AUDIO_BUFFER_SIZE = 64 * 1024;
 constexpr size_t VS1053_CHUNK_SIZE = 32;
 constexpr size_t SERIAL_LINE_LEN = 384;
 constexpr size_t META_TITLE_LEN = 128;
@@ -100,13 +101,26 @@ uint32_t bytesPlayed = 0;
 uint32_t nextReconnectAt = 0;
 uint32_t icyMetaInterval = 0;
 uint32_t bytesUntilMeta = 0;
+uint16_t currentBitrateKbps = 0;
 bool streamUsesHttps = false;
+bool sdFilePlayback = false;
+bool playbackPaused = false;
+bool wifiManuallyStopped = false;
+bool progressAutoPrint = false;
+uint16_t currentSDTrackIndex = 0;
+uint32_t sdAudioFileSize = 0;
+uint32_t nextSDProgressAt = 0;
+File sdAudioFile;
+char sdAudioFileName[96] = {};
+char sdTrackTitle[META_TITLE_LEN] = {};
+char sdTrackArtist[META_TITLE_LEN] = {};
 char currentMetaTitle[META_TITLE_LEN] = {};
 char icyMetaBuffer[META_BUFFER_LEN] = {};
 uint16_t icyMetaBytesExpected = 0;
 uint16_t icyMetaBytesRead = 0;
 bool icyReadingMetadata = false;
 bool sdMounted = false;
+uint8_t savedStation = 0xFF;
 
 char serialLine[SERIAL_LINE_LEN];
 size_t serialLineLength = 0;
@@ -185,6 +199,163 @@ bool loadStations() {
   return true;
 }
 
+void loadRadioState() {
+  radioPrefs.begin("radio", false);
+  uint8_t restoredStation = radioPrefs.getUChar("station", 0);
+
+  if (restoredStation >= STATION_COUNT || !stations[restoredStation].url[0]) {
+    restoredStation = 0;
+    for (uint8_t i = 0; i < STATION_COUNT; ++i) {
+      if (stations[i].url[0]) {
+        restoredStation = i;
+        break;
+      }
+    }
+  }
+
+  currentStation = restoredStation;
+  savedStation = currentStation;
+  isDirectStation = false;
+  Serial.printf("Restored station=%u\r\n", currentStation + 1);
+}
+
+void saveCurrentStation() {
+  if (currentStation >= STATION_COUNT || !stations[currentStation].url[0] || savedStation == currentStation) return;
+  radioPrefs.putUChar("station", currentStation);
+  savedStation = currentStation;
+  Serial.printf("saved_station=%u\r\n", currentStation + 1);
+}
+
+const char *cyrillicToAscii(uint32_t codepoint) {
+  switch (codepoint) {
+    case 0x0410: return "A";   case 0x0430: return "a";
+    case 0x0411: return "B";   case 0x0431: return "b";
+    case 0x0412: return "V";   case 0x0432: return "v";
+    case 0x0413: return "G";   case 0x0433: return "g";
+    case 0x0414: return "D";   case 0x0434: return "d";
+    case 0x0415: return "E";   case 0x0435: return "e";
+    case 0x0401: return "E";   case 0x0451: return "e";
+    case 0x0416: return "Zh";  case 0x0436: return "zh";
+    case 0x0417: return "Z";   case 0x0437: return "z";
+    case 0x0418: return "I";   case 0x0438: return "i";
+    case 0x0419: return "Y";   case 0x0439: return "y";
+    case 0x041A: return "K";   case 0x043A: return "k";
+    case 0x041B: return "L";   case 0x043B: return "l";
+    case 0x041C: return "M";   case 0x043C: return "m";
+    case 0x041D: return "N";   case 0x043D: return "n";
+    case 0x041E: return "O";   case 0x043E: return "o";
+    case 0x041F: return "P";   case 0x043F: return "p";
+    case 0x0420: return "R";   case 0x0440: return "r";
+    case 0x0421: return "S";   case 0x0441: return "s";
+    case 0x0422: return "T";   case 0x0442: return "t";
+    case 0x0423: return "U";   case 0x0443: return "u";
+    case 0x0424: return "F";   case 0x0444: return "f";
+    case 0x0425: return "H";   case 0x0445: return "h";
+    case 0x0426: return "Ts";  case 0x0446: return "ts";
+    case 0x0427: return "Ch";  case 0x0447: return "ch";
+    case 0x0428: return "Sh";  case 0x0448: return "sh";
+    case 0x0429: return "Sch"; case 0x0449: return "sch";
+    case 0x042A: return "'";   case 0x044A: return "'";
+    case 0x042B: return "Y";   case 0x044B: return "y";
+    case 0x042C: return "'";   case 0x044C: return "'";
+    case 0x042D: return "E";   case 0x044D: return "e";
+    case 0x042E: return "Yu";  case 0x044E: return "yu";
+    case 0x042F: return "Ya";  case 0x044F: return "ya";
+    default: return nullptr;
+  }
+}
+
+char utf8ascii(char ascii) {
+  static const char lutC3[] = "AAAAAAACEEEEIIIIDNOOOOO#0UUUU###"
+                              "aaaaaaaceeeeiiiidnooooo##uuuuyyy";
+  static uint8_t previous = 0;
+  const uint8_t current = static_cast<uint8_t>(ascii);
+  char result = '\0';
+
+  if (current <= 0x7F) {
+    previous = 0;
+    result = ascii;
+  } else {
+    switch (previous) {
+      case 0xC2:
+        if (current == 0xAC) result = 'E';
+        else result = '~';
+        break;
+      case 0xC3:
+        if (current >= 0x80 && current <= 0xBF) result = lutC3[current - 0x80];
+        break;
+    }
+    previous = current;
+  }
+
+  return result == '#' || result == '0' ? '\0' : result;
+}
+
+void utf8ascii_ip(char *text) {
+  size_t write = 0;
+  for (size_t read = 0; text[read]; ++read) {
+    const char converted = utf8ascii(text[read]);
+    if (converted) text[write++] = converted;
+  }
+  text[write] = '\0';
+}
+
+String utf8ascii(const char *text) {
+  String result;
+  for (size_t i = 0; text && text[i]; ++i) {
+    const char converted = utf8ascii(text[i]);
+    if (converted) result += converted;
+  }
+  return result;
+}
+
+String displaySafeText(const char *text) {
+  String result;
+  if (!text) return result;
+
+  for (size_t i = 0; text[i];) {
+    const uint8_t c = static_cast<uint8_t>(text[i]);
+    uint32_t codepoint = 0;
+    size_t advance = 1;
+
+    if (c < 0x80) {
+      codepoint = c;
+    } else if ((c & 0xE0) == 0xC0 && text[i + 1]) {
+      codepoint = ((c & 0x1F) << 6) | (static_cast<uint8_t>(text[i + 1]) & 0x3F);
+      advance = 2;
+    } else if ((c & 0xF0) == 0xE0 && text[i + 1] && text[i + 2]) {
+      codepoint = ((c & 0x0F) << 12) |
+                  ((static_cast<uint8_t>(text[i + 1]) & 0x3F) << 6) |
+                  (static_cast<uint8_t>(text[i + 2]) & 0x3F);
+      advance = 3;
+    } else {
+      ++i;
+      continue;
+    }
+
+    if (codepoint >= 32 && codepoint <= 126) {
+      result += static_cast<char>(codepoint);
+    } else if (const char *mapped = cyrillicToAscii(codepoint)) {
+      result += mapped;
+    } else if (codepoint >= 0x00C0 && codepoint <= 0x00FF) {
+      const char latin = utf8ascii(static_cast<char>(0xC3));
+      (void)latin;
+      const char converted = utf8ascii(static_cast<char>(0x80 + (codepoint - 0x00C0)));
+      if (converted) result += converted;
+    } else if (codepoint == 0x20AC) {
+      result += "E";
+    }
+
+    i += advance;
+  }
+
+  return result;
+}
+
+void displayPrintSafe(const char *text) {
+  display.println(displaySafeText(text));
+}
+
 void displayStatus(const char *line1, const char *line2 = "", const char *line3 = "") {
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
@@ -192,17 +363,22 @@ void displayStatus(const char *line1, const char *line2 = "", const char *line3 
   display.setCursor(0, OLED_LINE_Y[0]);
   display.println("ESP ZERO RADIO 3");
   display.setCursor(0, OLED_LINE_Y[1]);
-  display.println(line1);
+  displayPrintSafe(line1);
   display.setCursor(0, OLED_LINE_Y[2]);
-  display.println(line2);
+  displayPrintSafe(line2);
   display.setCursor(0, OLED_LINE_Y[3]);
-  display.println(line3);
+  displayPrintSafe(line3);
   display.display();
 }
 
 void displayCurrentStation(const char *state) {
   char slot[20];
-  if (isDirectStation) snprintf(slot, sizeof(slot), "%s URL", state);
+  if (sdFilePlayback) {
+    if (currentSDTrackIndex > 0) snprintf(slot, sizeof(slot), "%s SD #%02u", state, currentSDTrackIndex);
+    else snprintf(slot, sizeof(slot), "%s SD", state);
+    displayStatus(slot, sdTrackTitle[0] ? sdTrackTitle : "MP3 track", sdTrackArtist[0] ? sdTrackArtist : "Unknown artist");
+    return;
+  } else if (isDirectStation) snprintf(slot, sizeof(slot), "%s URL", state);
   else snprintf(slot, sizeof(slot), "%s #%u", state, currentStation + 1);
   displayStatus(slot, activeStation().name, currentMetaTitle[0] ? currentMetaTitle : "Serial: help");
 }
@@ -361,6 +537,7 @@ bool connectWiFiSlot(uint8_t slot) {
   return true;
 }
 bool connectWiFi() {
+  wifiManuallyStopped = false;
   displayStatus("WiFi", "Connecting...");
   Serial.println("WiFi connecting...");
 
@@ -447,6 +624,7 @@ bool connectStream() {
     radioClient = &radioHttpClient;
   }
   clearMetadata();
+  currentBitrateKbps = 0;
 
   if (!radioClient->connect(host, port)) {
     Serial.println("Stream connection failed");
@@ -475,6 +653,9 @@ bool connectStream() {
       icyMetaInterval = static_cast<uint32_t>(lowerLine.substring(12).toInt());
       bytesUntilMeta = icyMetaInterval;
     }
+    if (lowerLine.startsWith("icy-br:")) {
+      currentBitrateKbps = static_cast<uint16_t>(lowerLine.substring(7).toInt());
+    }
     if (line.length() == 0) {
       headerDone = true;
       break;
@@ -491,19 +672,32 @@ bool connectStream() {
   xStreamBufferReset(audioBuffer);
   bytesReceived = 0;
   bytesPlayed = 0;
+  nextSDProgressAt = millis() + 3000;
   isPlaying = true;
+  playbackPaused = false;
   displayCurrentStation("PLAYING");
   Serial.printf("Stream started%s\r\n", icyMetaInterval ? " with metadata" : "");
+  if (currentBitrateKbps > 0) Serial.printf("bitrate=%u kbps\r\n", currentBitrateKbps);
   Serial.printf("station_changed=%s\r\n", activeStation().name);
   printMeta();
   return true;
 }
 
 void stopPlayback() {
+  playbackPaused = false;
   playbackRequested = false;
   isPlaying = false;
   radioHttpClient.stop();
   radioHttpsClient.stop();
+  if (sdAudioFile) sdAudioFile.close();
+  sdFilePlayback = false;
+  sdAudioFileName[0] = '\0';
+  sdTrackTitle[0] = '\0';
+  sdTrackArtist[0] = '\0';
+  currentSDTrackIndex = 0;
+  sdAudioFileSize = 0;
+  nextSDProgressAt = 0;
+  currentBitrateKbps = 0;
   xStreamBufferReset(audioBuffer);
   displayCurrentStation("STOPPED");
   Serial.println("Playback stopped");
@@ -614,13 +808,20 @@ void printHelp() {
   Serial.println("  info");
   Serial.println("  meta");
   Serial.println("  sd  (show microSD status and root files)");
+  Serial.println("  mp3 <file.mp3>  (play MP3 file from microSD)");
+  Serial.println("  playf <track number>  (play MP3 from the sd list)");
   Serial.println("  set <1..64> <station name> : <http(s)://url>");
   Serial.println("      (the reverse URL : name order also works)");
   Serial.println("  play [1..64]");
   Serial.println("  pu <http(s)://url>  (play URL without saving it)");
+  Serial.println("  per, per 0, per 1  (show/disable/enable progress)");
+  Serial.println("  pause");
+  Serial.println("  resume");
   Serial.println("  stop");
   Serial.println("  restart");
   Serial.println("  wifi  (show saved WiFi accounts)");
+  Serial.println("  wifi stop  (turn WiFi off)");
+  Serial.println("  wifi start  (turn WiFi on)");
   Serial.println("  ssid1 <name>, ssid2 <name>, ssid3 <name>");
   Serial.println("  pass1 <password>, pass2 <password>, pass3 <password>");
   Serial.println("  vol=<0..100>, vol+, vol-");
@@ -630,19 +831,29 @@ void printHelp() {
 }
 
 void printInfo() {
-  Serial.printf("state=%s\r\n", isPlaying ? "PLAYING" : "STOPPED");
-  if (isDirectStation) Serial.println("station=direct");
+  Serial.printf("state=%s\r\n", playbackPaused ? "PAUSED" : (isPlaying ? "PLAYING" : "STOPPED"));
+  if (sdFilePlayback) Serial.printf("station=sd:%s\r\n", sdAudioFileName);
+  else if (isDirectStation) Serial.println("station=direct");
   else Serial.printf("station=%u\r\n", currentStation + 1);
-  Serial.printf("name=%s\r\n", activeStation().name);
-  Serial.printf("url=%s\r\n", activeStation().url);
+  Serial.printf("name=%s\r\n", sdFilePlayback ? sdTrackTitle : activeStation().name);
+  if (sdFilePlayback) Serial.printf("artist=%s\r\n", sdTrackArtist);
+  Serial.printf("url=%s\r\n", sdFilePlayback ? "<microSD>" : activeStation().url);
   Serial.printf("vol=%u\r\n", volumeLevel);
   Serial.printf("bass=%u\r\n", bassLevel);
   Serial.printf("trebl=%u\r\n", trebleLevel);
+  Serial.printf("per_auto=%u\r\n", progressAutoPrint ? 1 : 0);
+  Serial.printf("wifi=%s\r\n", wifiManuallyStopped ? "off" : (WiFi.status() == WL_CONNECTED ? "connected" : "disconnected"));
   Serial.printf("wifi_slot=%u\r\n", activeWifiSlot + 1);
   Serial.printf("wifi_ssid=%s\r\n", wifiSsids[activeWifiSlot].isEmpty() ? "<empty>" : wifiSsids[activeWifiSlot].c_str());
   Serial.printf("buffer=%u/%u\r\n", static_cast<unsigned>(xStreamBufferBytesAvailable(audioBuffer)), AUDIO_BUFFER_SIZE);
+  Serial.printf("heap_free=%lu\r\n", static_cast<unsigned long>(ESP.getFreeHeap()));
+  Serial.printf("heap_min_free=%lu\r\n", static_cast<unsigned long>(ESP.getMinFreeHeap()));
+  Serial.printf("heap_max_alloc=%lu\r\n", static_cast<unsigned long>(ESP.getMaxAllocHeap()));
   Serial.printf("received=%lu\r\n", static_cast<unsigned long>(bytesReceived));
   Serial.printf("played=%lu\r\n", static_cast<unsigned long>(bytesPlayed));
+  Serial.printf("bitrate=%s", currentBitrateKbps > 0 ? "" : "<unknown>");
+  if (currentBitrateKbps > 0) Serial.printf("%u kbps", currentBitrateKbps);
+  Serial.print("\r\n");
   Serial.printf("https=%s\r\n", streamUsesHttps ? "yes" : "no");
   Serial.printf("icy_metaint=%lu\r\n", static_cast<unsigned long>(icyMetaInterval));
   Serial.printf("meta=%s\r\n", currentMetaTitle[0] ? currentMetaTitle : "<none>");
@@ -678,6 +889,20 @@ bool mountSDCard() {
   return sdMounted;
 }
 
+const char *baseFileName(const char *path) {
+  const char *slash = strrchr(path, '/');
+  return slash ? slash + 1 : path;
+}
+
+bool isMP3FileName(const char *name) {
+  const char *dot = strrchr(name, '.');
+  return dot && strcasecmp(dot, ".mp3") == 0;
+}
+
+void printSDTrackLine(uint16_t index, const char *name, uint64_t sizeBytes) {
+  Serial.printf("[%02u]   %s   %.1f mb\r\n", index, baseFileName(name), sizeBytes / 1000000.0);
+}
+
 void printSDRootFiles() {
   File root = SD.open("/");
   if (!root) {
@@ -692,17 +917,17 @@ void printSDRootFiles() {
 
   size_t count = 0;
   for (File file = root.openNextFile(); file; file = root.openNextFile()) {
-    Serial.printf("  %s%s", file.name(), file.isDirectory() ? "/" : "");
-    if (!file.isDirectory()) Serial.printf("  %lu bytes", static_cast<unsigned long>(file.size()));
-    Serial.print("\r\n");
+    if (!file.isDirectory() && isMP3FileName(file.name())) {
+      ++count;
+      printSDTrackLine(count, file.name(), file.size());
+    }
     file.close();
-    ++count;
     if (count >= 32) {
       Serial.println("  ...");
       break;
     }
   }
-  if (count == 0) Serial.println("  <empty>");
+  if (count == 0) Serial.println("  <no mp3 files>");
   root.close();
 }
 
@@ -726,6 +951,477 @@ void printSDInfo() {
   Serial.printf("sd_size_mb=%llu\r\n", static_cast<unsigned long long>(SD.cardSize() / (1024ULL * 1024ULL)));
   Serial.println("sd_root:");
   printSDRootFiles();
+}
+
+bool openSDFilePath(const char *requestedPath) {
+  char path[128];
+  snprintf(path, sizeof(path), "%s", requestedPath);
+  trimInPlace(path);
+  if (!path[0]) return false;
+
+  char normalized[128];
+  if (path[0] == '/') snprintf(normalized, sizeof(normalized), "%s", path);
+  else snprintf(normalized, sizeof(normalized), "/%s", path);
+
+  sdAudioFile = SD.open(normalized, FILE_READ);
+  if (!sdAudioFile || sdAudioFile.isDirectory()) {
+    if (sdAudioFile) sdAudioFile.close();
+    return false;
+  }
+
+  snprintf(sdAudioFileName, sizeof(sdAudioFileName), "%s", normalized);
+  sdAudioFileSize = sdAudioFile.size();
+  return true;
+}
+
+uint32_t readSynchsafeUInt32(const uint8_t *bytes) {
+  return (static_cast<uint32_t>(bytes[0] & 0x7F) << 21) |
+         (static_cast<uint32_t>(bytes[1] & 0x7F) << 14) |
+         (static_cast<uint32_t>(bytes[2] & 0x7F) << 7) |
+         static_cast<uint32_t>(bytes[3] & 0x7F);
+}
+
+uint32_t readBigEndianUInt32(const uint8_t *bytes) {
+  return (static_cast<uint32_t>(bytes[0]) << 24) |
+         (static_cast<uint32_t>(bytes[1]) << 16) |
+         (static_cast<uint32_t>(bytes[2]) << 8) |
+         static_cast<uint32_t>(bytes[3]);
+}
+
+uint16_t mp3BitrateFromHeader(uint32_t header) {
+  if ((header & 0xFFE00000UL) != 0xFFE00000UL) return 0;
+
+  const uint8_t versionId = (header >> 19) & 0x03;
+  const uint8_t layerId = (header >> 17) & 0x03;
+  const uint8_t bitrateIndex = (header >> 12) & 0x0F;
+  if (versionId == 1 || layerId == 0 || bitrateIndex == 0 || bitrateIndex == 0x0F) return 0;
+
+  static const uint16_t mpeg1Layer1[] = {0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0};
+  static const uint16_t mpeg1Layer2[] = {0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0};
+  static const uint16_t mpeg1Layer3[] = {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0};
+  static const uint16_t mpeg2Layer1[] = {0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0};
+  static const uint16_t mpeg2Layer23[] = {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0};
+
+  if (versionId == 3) {
+    if (layerId == 3) return mpeg1Layer1[bitrateIndex];
+    if (layerId == 2) return mpeg1Layer2[bitrateIndex];
+    return mpeg1Layer3[bitrateIndex];
+  }
+
+  if (layerId == 3) return mpeg2Layer1[bitrateIndex];
+  return mpeg2Layer23[bitrateIndex];
+}
+
+uint32_t mp3DataStartOffset(File &file) {
+  uint8_t header[10];
+  if (!file.seek(0) || file.read(header, sizeof(header)) != sizeof(header)) return 0;
+  if (memcmp(header, "ID3", 3) != 0) return 0;
+
+  uint32_t offset = 10 + readSynchsafeUInt32(header + 6);
+  if (header[5] & 0x10) offset += 10;  // footer present
+  return offset < file.size() ? offset : 0;
+}
+
+uint16_t readMP3BitrateKbps(File &file) {
+  uint32_t pos = mp3DataStartOffset(file);
+  const uint32_t maxScanEnd = min(static_cast<uint32_t>(file.size()), static_cast<uint32_t>(pos + 4096UL));
+
+  if (!file.seek(pos)) return 0;
+  uint8_t window[4] = {};
+  size_t filled = 0;
+
+  while (pos < maxScanEnd) {
+    const int byteValue = file.read();
+    if (byteValue < 0) break;
+    ++pos;
+    window[0] = window[1];
+    window[1] = window[2];
+    window[2] = window[3];
+    window[3] = static_cast<uint8_t>(byteValue);
+    if (filled < 4) {
+      ++filled;
+      continue;
+    }
+
+    const uint32_t header = (static_cast<uint32_t>(window[0]) << 24) |
+                            (static_cast<uint32_t>(window[1]) << 16) |
+                            (static_cast<uint32_t>(window[2]) << 8) |
+                            static_cast<uint32_t>(window[3]);
+    const uint16_t bitrate = mp3BitrateFromHeader(header);
+    if (bitrate > 0) return bitrate;
+  }
+
+  return 0;
+}
+
+void cleanID3Text(char *text) {
+  char *write = text;
+  bool previousSpace = false;
+  for (char *read = text; *read; ++read) {
+    const unsigned char c = static_cast<unsigned char>(*read);
+    if (c < 32) {
+      if (!previousSpace && write != text) {
+        *write++ = ' ';
+        previousSpace = true;
+      }
+      continue;
+    }
+    if (isspace(c)) {
+      if (!previousSpace && write != text) {
+        *write++ = ' ';
+        previousSpace = true;
+      }
+      continue;
+    }
+    *write++ = static_cast<char>(c);
+    previousSpace = false;
+  }
+  *write = '\0';
+  trimInPlace(text);
+}
+
+void appendUtf8Codepoint(char *dest, size_t destSize, size_t &out, uint32_t codepoint) {
+  if (out >= destSize - 1 || codepoint == 0) return;
+
+  if (codepoint < 0x80) {
+    dest[out++] = static_cast<char>(codepoint);
+  } else if (codepoint < 0x800 && out + 2 < destSize) {
+    dest[out++] = static_cast<char>(0xC0 | (codepoint >> 6));
+    dest[out++] = static_cast<char>(0x80 | (codepoint & 0x3F));
+  } else if (out + 3 < destSize) {
+    dest[out++] = static_cast<char>(0xE0 | (codepoint >> 12));
+    dest[out++] = static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F));
+    dest[out++] = static_cast<char>(0x80 | (codepoint & 0x3F));
+  }
+}
+
+void copyID3TextFrame(const uint8_t *data, size_t length, char *dest, size_t destSize) {
+  if (!data || length == 0 || destSize == 0) return;
+
+  dest[0] = '\0';
+  const uint8_t encoding = data[0];
+  size_t out = 0;
+
+  if (encoding == 1 || encoding == 2) {
+    size_t pos = 1;
+    if (length >= 3 && ((data[1] == 0xFF && data[2] == 0xFE) || (data[1] == 0xFE && data[2] == 0xFF))) pos = 3;
+    const bool littleEndian = length >= 3 && data[1] == 0xFF && data[2] == 0xFE;
+    for (; pos + 1 < length && out < destSize - 1; pos += 2) {
+      const uint16_t code = littleEndian
+                                ? (static_cast<uint16_t>(data[pos]) | (static_cast<uint16_t>(data[pos + 1]) << 8))
+                                : ((static_cast<uint16_t>(data[pos]) << 8) | data[pos + 1]);
+      if (code == 0) continue;
+      appendUtf8Codepoint(dest, destSize, out, code);
+    }
+  } else {
+    for (size_t pos = 1; pos < length && out < destSize - 1; ++pos) {
+      if (data[pos] == 0) continue;
+      dest[out++] = static_cast<char>(data[pos]);
+    }
+  }
+
+  dest[out] = '\0';
+  cleanID3Text(dest);
+}
+
+bool readID3v1Metadata(File &file) {
+  if (file.size() < 128) return false;
+
+  uint8_t tag[128];
+  if (!file.seek(file.size() - 128) || file.read(tag, sizeof(tag)) != sizeof(tag)) return false;
+  if (memcmp(tag, "TAG", 3) != 0) return false;
+
+  char title[31] = {};
+  char artist[31] = {};
+  memcpy(title, tag + 3, 30);
+  memcpy(artist, tag + 33, 30);
+  cleanID3Text(title);
+  cleanID3Text(artist);
+
+  if (title[0]) snprintf(sdTrackTitle, sizeof(sdTrackTitle), "%s", title);
+  if (artist[0]) snprintf(sdTrackArtist, sizeof(sdTrackArtist), "%s", artist);
+  return sdTrackTitle[0] || sdTrackArtist[0];
+}
+
+bool readID3v2Metadata(File &file) {
+  uint8_t header[10];
+  if (!file.seek(0) || file.read(header, sizeof(header)) != sizeof(header)) return false;
+  if (memcmp(header, "ID3", 3) != 0) return false;
+
+  const uint8_t version = header[3];
+  if (version < 3 || version > 4) return false;
+
+  const uint32_t tagSize = readSynchsafeUInt32(header + 6);
+  const uint32_t tagEnd = 10 + tagSize;
+  uint32_t pos = 10;
+
+  while (pos + 10 <= tagEnd && pos + 10 <= file.size()) {
+    uint8_t frameHeader[10];
+    if (!file.seek(pos) || file.read(frameHeader, sizeof(frameHeader)) != sizeof(frameHeader)) break;
+    if (frameHeader[0] == 0) break;
+
+    char frameId[5] = {};
+    memcpy(frameId, frameHeader, 4);
+    const uint32_t frameSize = version == 4 ? readSynchsafeUInt32(frameHeader + 4) : readBigEndianUInt32(frameHeader + 4);
+    pos += 10;
+    if (frameSize == 0 || pos + frameSize > tagEnd || pos + frameSize > file.size()) break;
+
+    const bool wantedTitle = strcmp(frameId, "TIT2") == 0;
+    const bool wantedArtist = strcmp(frameId, "TPE1") == 0;
+    if ((wantedTitle && !sdTrackTitle[0]) || (wantedArtist && !sdTrackArtist[0])) {
+      const size_t readLength = min(static_cast<size_t>(frameSize), static_cast<size_t>(160));
+      uint8_t frameData[160];
+      if (file.seek(pos) && file.read(frameData, readLength) == readLength) {
+        copyID3TextFrame(frameData, readLength, wantedTitle ? sdTrackTitle : sdTrackArtist, META_TITLE_LEN);
+      }
+      if (sdTrackTitle[0] && sdTrackArtist[0]) return true;
+    }
+
+    pos += frameSize;
+  }
+
+  return sdTrackTitle[0] || sdTrackArtist[0];
+}
+
+void loadSDMP3Metadata() {
+  sdTrackTitle[0] = '\0';
+  sdTrackArtist[0] = '\0';
+
+  readID3v2Metadata(sdAudioFile);
+  if (!sdTrackTitle[0] || !sdTrackArtist[0]) readID3v1Metadata(sdAudioFile);
+
+  if (!sdTrackTitle[0]) snprintf(sdTrackTitle, sizeof(sdTrackTitle), "Track %02u", currentSDTrackIndex > 0 ? currentSDTrackIndex : 0);
+  if (!sdTrackArtist[0]) snprintf(sdTrackArtist, sizeof(sdTrackArtist), "Unknown artist");
+  sdAudioFile.seek(0);
+}
+
+bool findSDTrackPathByIndex(uint16_t requestedIndex, char *path, size_t pathSize) {
+  if (requestedIndex == 0) return false;
+
+  File root = SD.open("/");
+  if (!root || !root.isDirectory()) {
+    if (root) root.close();
+    return false;
+  }
+
+  uint16_t index = 0;
+  for (File file = root.openNextFile(); file; file = root.openNextFile()) {
+    if (!file.isDirectory() && isMP3FileName(file.name())) {
+      ++index;
+      if (index == requestedIndex) {
+        snprintf(path, pathSize, "/%s", baseFileName(file.name()));
+        file.close();
+        root.close();
+        return true;
+      }
+    }
+    file.close();
+  }
+
+  root.close();
+  return false;
+}
+
+uint16_t findSDTrackIndexByPath(const char *requestedPath) {
+  if (!requestedPath || !requestedPath[0]) return 0;
+  const char *requestedName = baseFileName(requestedPath);
+
+  File root = SD.open("/");
+  if (!root || !root.isDirectory()) {
+    if (root) root.close();
+    return 0;
+  }
+
+  uint16_t index = 0;
+  for (File file = root.openNextFile(); file; file = root.openNextFile()) {
+    if (!file.isDirectory() && isMP3FileName(file.name())) {
+      ++index;
+      if (strcasecmp(baseFileName(file.name()), requestedName) == 0) {
+        file.close();
+        root.close();
+        return index;
+      }
+    }
+    file.close();
+  }
+
+  root.close();
+  return 0;
+}
+
+bool startSDMP3Playback(char *path, bool announceStop = true) {
+  if (!mountSDCard()) {
+    Serial.println("sd=not_mounted");
+    Serial.println("Use sd to check the microSD card.");
+    return false;
+  }
+
+  if (announceStop) stopPlayback();
+
+  if (!openSDFilePath(path)) {
+    Serial.println("MP3 file not found. Example: mp3 test.mp3 or mp3 /music/test.mp3");
+    return false;
+  }
+
+  sdFilePlayback = true;
+  playbackPaused = false;
+  currentSDTrackIndex = findSDTrackIndexByPath(sdAudioFileName);
+  loadSDMP3Metadata();
+  currentBitrateKbps = readMP3BitrateKbps(sdAudioFile);
+  sdAudioFile.seek(0);
+  isDirectStation = false;
+  playbackRequested = false;
+  clearMetadata();
+  xStreamBufferReset(audioBuffer);
+  bytesReceived = 0;
+  bytesPlayed = 0;
+  isPlaying = true;
+  displayCurrentStation("PLAYING");
+  Serial.printf("Playing SD MP3: %s\r\n", sdAudioFileName);
+  if (currentBitrateKbps > 0) Serial.printf("bitrate=%u kbps\r\n", currentBitrateKbps);
+  startAudioTask();
+  return true;
+}
+
+void startSDMP3PlaybackByIndex(uint16_t trackIndex) {
+  if (!mountSDCard()) {
+    Serial.println("sd=not_mounted");
+    Serial.println("Use sd to check the microSD card.");
+    return;
+  }
+
+  char path[128];
+  if (!findSDTrackPathByIndex(trackIndex, path, sizeof(path))) {
+    Serial.println("Track number not found. Use sd to show the MP3 list.");
+    return;
+  }
+
+  if (startSDMP3Playback(path)) currentSDTrackIndex = trackIndex;
+}
+
+bool startNextSDTrack() {
+  if (!mountSDCard()) return false;
+
+  uint16_t nextTrack = currentSDTrackIndex == 0 ? 1 : currentSDTrackIndex + 1;
+  char path[128];
+  if (!findSDTrackPathByIndex(nextTrack, path, sizeof(path))) {
+    nextTrack = 1;
+    if (!findSDTrackPathByIndex(nextTrack, path, sizeof(path))) return false;
+  }
+
+  Serial.printf("Auto next SD track: [%02u]\r\n", nextTrack);
+  if (!startSDMP3Playback(path, false)) return false;
+  currentSDTrackIndex = nextTrack;
+  return true;
+}
+
+uint32_t currentPlaybackPercent() {
+  if (sdFilePlayback && sdAudioFileSize > 0) {
+    uint32_t percent = static_cast<uint32_t>((static_cast<uint64_t>(bytesPlayed) * 100ULL) / sdAudioFileSize);
+    return percent > 100 ? 100 : percent;
+  }
+
+  if (isPlaying || playbackRequested || playbackPaused) return 100;
+  return 0;
+}
+
+void printPlaybackPercent() {
+  uint32_t percent = currentPlaybackPercent();
+  if (percent > 100) percent = 100;
+  if (sdFilePlayback) Serial.printf("track [%02u] %lu%%\r\n", currentSDTrackIndex, static_cast<unsigned long>(percent));
+  else Serial.printf("track [radio] %lu%%\r\n", static_cast<unsigned long>(percent));
+}
+
+void printSDPlaybackProgress() {
+  if (!progressAutoPrint || !sdFilePlayback || !isPlaying || playbackPaused || sdAudioFileSize == 0) return;
+  const uint32_t now = millis();
+  if (now < nextSDProgressAt) return;
+
+  nextSDProgressAt = now + 3000;
+  printPlaybackPercent();
+}
+
+void readSDFileToBuffer() {
+  static uint8_t sdBuffer[512];
+  if (!isPlaying || !sdFilePlayback || playbackPaused) return;
+
+  while (isPlaying && sdFilePlayback && xStreamBufferSpacesAvailable(audioBuffer) >= sizeof(sdBuffer)) {
+    const int count = sdAudioFile.read(sdBuffer, sizeof(sdBuffer));
+    if (count > 0) {
+      bytesReceived += count;
+      sendAudioToBuffer(sdBuffer, static_cast<size_t>(count));
+      readSerialCommands();
+      continue;
+    }
+
+    if (xStreamBufferBytesAvailable(audioBuffer) > 0) return;
+
+    char finishedName[sizeof(sdAudioFileName)];
+    snprintf(finishedName, sizeof(finishedName), "%s", sdAudioFileName);
+    sdAudioFile.close();
+    Serial.printf("SD MP3 finished: %s\r\n", finishedName);
+    isPlaying = false;
+    sdFilePlayback = false;
+    sdAudioFileName[0] = '\0';
+    if (startNextSDTrack()) break;
+    currentSDTrackIndex = 0;
+    displayStatus("STOPPED SD", finishedName, "Serial: help");
+    break;
+  }
+}
+
+void pausePlayback() {
+  if (playbackPaused) {
+    Serial.println("Already paused");
+    return;
+  }
+
+  if (sdFilePlayback && sdAudioFile) {
+    const size_t bufferedBytes = xStreamBufferBytesAvailable(audioBuffer);
+    const uint32_t filePosition = sdAudioFile.position();
+    sdAudioFile.seek(bufferedBytes < filePosition ? filePosition - bufferedBytes : 0);
+    xStreamBufferReset(audioBuffer);
+    playbackPaused = true;
+    isPlaying = false;
+    displayCurrentStation("PAUSED");
+    Serial.printf("Paused SD MP3: %s\r\n", sdAudioFileName);
+    return;
+  }
+
+  if (isPlaying || playbackRequested) {
+    playbackPaused = true;
+    isPlaying = false;
+    playbackRequested = false;
+    radioHttpClient.stop();
+    radioHttpsClient.stop();
+    xStreamBufferReset(audioBuffer);
+    displayCurrentStation("PAUSED");
+    Serial.println("Radio paused");
+    return;
+  }
+
+  Serial.println("Nothing to pause");
+}
+
+void resumePlayback() {
+  if (sdFilePlayback && sdAudioFile) {
+    playbackPaused = false;
+    isPlaying = true;
+    displayCurrentStation("PLAYING");
+    Serial.printf("Resumed SD MP3: %s\r\n", sdAudioFileName);
+    startAudioTask();
+    return;
+  }
+
+  if (!activeStation().url[0]) {
+    Serial.println("No radio station selected. Use play <n> or pu <url> first.");
+    return;
+  }
+
+  playbackPaused = false;
+  playbackRequested = true;
+  Serial.println("Resuming radio...");
+  if (connectStream()) startAudioTask();
 }
 
 bool setLevelCommand(const String &command, const char *name, uint8_t &level) {
@@ -763,6 +1459,37 @@ bool parseWiFiCommandSlot(const String &command, const char *prefix, uint8_t &sl
 bool processWiFiCommand(char *line, const String &command) {
   if (command == "wifi") {
     printWiFiCredentials();
+    return true;
+  }
+
+  if (command == "wifi stop") {
+    wifiManuallyStopped = true;
+    if (!sdFilePlayback) {
+      isPlaying = false;
+      playbackRequested = false;
+      playbackPaused = false;
+      radioHttpClient.stop();
+      radioHttpsClient.stop();
+      xStreamBufferReset(audioBuffer);
+    }
+    WiFi.disconnect(true, false);
+    WiFi.mode(WIFI_OFF);
+    displayStatus("WiFi OFF", "Radio stopped", "SD is available");
+    Serial.println("WiFi stopped");
+    return true;
+  }
+
+  if (command == "wifi start") {
+    wifiManuallyStopped = false;
+    Serial.println("WiFi starting...");
+    if (connectWiFi()) {
+      Serial.println("WiFi started");
+      if (!sdFilePlayback && playbackRequested && activeStation().url[0]) {
+        if (connectStream()) startAudioTask();
+      }
+    } else {
+      Serial.println("WiFi start failed");
+    }
     return true;
   }
 
@@ -864,6 +1591,23 @@ void processCommand(char *line) {
   if (command == "set") { printFreeStationSlots(); return; }
   if (command == "stations") { printStations(); return; }
   if (processWiFiCommand(line, command)) return;
+  if (command == "per") {
+    printPlaybackPercent();
+    return;
+  }
+  if (command == "per 0") {
+    progressAutoPrint = false;
+    Serial.println("per_auto=0");
+    return;
+  }
+  if (command == "per 1") {
+    progressAutoPrint = true;
+    nextSDProgressAt = millis() + 3000;
+    Serial.println("per_auto=1");
+    return;
+  }
+  if (command == "pause") { pausePlayback(); return; }
+  if (command == "resume") { resumePlayback(); return; }
   if (command == "stop") { stopPlayback(); return; }
   if (command == "restart") {
     Serial.println("Restarting...");
@@ -882,6 +1626,19 @@ void processCommand(char *line) {
     return;
   }
 
+  if (command.startsWith("playf ")) {
+    char *value = line + 6;
+    trimInPlace(value);
+    char *end = nullptr;
+    const long track = strtol(value, &end, 10);
+    if (value[0] == '\0' || *end != '\0' || track < 1 || track > 999) {
+      Serial.println("Usage: playf <track number>");
+      return;
+    }
+    startSDMP3PlaybackByIndex(static_cast<uint16_t>(track));
+    return;
+  }
+
   if (command == "play" || command.startsWith("play ")) {
     if (command.length() > 4) {
       const long slot = command.substring(5).toInt();
@@ -891,11 +1648,13 @@ void processCommand(char *line) {
       }
       currentStation = static_cast<uint8_t>(slot - 1);
     }
+    if (sdFilePlayback) stopPlayback();
     if (!stations[currentStation].url[0]) {
       Serial.println("No station selected. Use set first.");
       return;
     }
     isDirectStation = false;
+    saveCurrentStation();
     playbackRequested = true;
     if (connectStream()) startAudioTask();
     return;
@@ -911,11 +1670,17 @@ void processCommand(char *line) {
       Serial.println("Usage: pu <http(s)://host[:port]/path>");
       return;
     }
+    if (sdFilePlayback) stopPlayback();
     snprintf(directStation.url, sizeof(directStation.url), "%s", url);
     snprintf(directStation.name, sizeof(directStation.name), "%s", host);
     isDirectStation = true;
     playbackRequested = true;
     if (connectStream()) startAudioTask();
+    return;
+  }
+
+  if (command.startsWith("mp3 ")) {
+    startSDMP3Playback(line + 4);
     return;
   }
 
@@ -979,6 +1744,7 @@ void setup() {
     setDefaultStation();
     Serial.println("Using default station list");
   }
+  loadRadioState();
   if (mountSDCard()) {
     Serial.println("microSD mounted");
   } else {
@@ -994,22 +1760,22 @@ void setup() {
 
 void loop() {
   readSerialCommands();
-  readStreamToBuffer();
+  if (sdFilePlayback) {
+    readSDFileToBuffer();
+    printSDPlaybackProgress();
+  }
+  else readStreamToBuffer();
 
-  if (playbackRequested && WiFi.status() != WL_CONNECTED && millis() >= nextReconnectAt) {
+  if (!wifiManuallyStopped && playbackRequested && WiFi.status() != WL_CONNECTED && millis() >= nextReconnectAt) {
     nextReconnectAt = millis() + 5000;
     if (connectWiFi()) return;
   }
-  if (playbackRequested && !isPlaying && activeStation().url[0] && millis() >= nextReconnectAt && WiFi.status() == WL_CONNECTED) {
+  if (!wifiManuallyStopped && playbackRequested && !isPlaying && activeStation().url[0] && millis() >= nextReconnectAt && WiFi.status() == WL_CONNECTED) {
     nextReconnectAt = millis() + 5000;
     if (connectStream()) startAudioTask();
   }
   vTaskDelay(1);
 }
-
-
-
-
 
 
 
