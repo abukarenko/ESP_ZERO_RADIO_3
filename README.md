@@ -159,33 +159,53 @@ set 3 http://stream.americanrootsradio.com:3035/stream : American Roots
 Проигрывание:
 
 ```text
-play
 play 1
-play 2
-pu http://149.3.104.166:8000/stream.ogg
-pu https://streaming.nrjaudio.fm/ouvfydoarp52
+mp3 music/test.mp3
+slot 1
+slot 2
+url http://149.3.104.166:8000/stream.ogg
+url https://streaming.nrjaudio.fm/ouvfydoarp52
+pause
+resume
 stop
 restart
 ```
 
+`play <номер>` запускает MP3 из списка microSD. `slot <номер>` запускает сохранённую радиостанцию, а `url <адрес>` — поток без сохранения. При SD `pause` останавливает файл и `resume` продолжает его с того же места. При радио `pause` снижает громкость до 2, а `resume` возвращает прежнее значение.
+
 Звук:
 
 ```text
-vol
-vol=30
-vol+
-vol-
+volume
+volume 30
+volume +
+volume -
+
+vol 30
+vol +
+vol -
 
 bass
-bass=40
-bass+
-bass-
+bass 40
+bass +
+bass -
 
-trebl
-trebl=50
-trebl+
-trebl-
+treble
+treble 50
+treble +
+treble -
+
+debug 1
+debug 0
 ```
+
+При `debug 1` после изменения громкости или тембра выводится значение и регистр VS1053: `SCI_VOL` для громкости либо `SCI_BASS` для bass/treble. `debug 0` отключает этот вывод.
+
+### Тембр VS1053
+
+`treble 0` — ровная АЧХ, `treble 100` — подъём до +10.5 dB; точка действия выбрана 8 kHz.
+
+В стандартном регистре `SCI_BASS` VS1053 нет отрицательного усиления баса: доступны только `0…+15 dB`. Поэтому `bass 0` — ровная АЧХ, а `bass 100` даёт +15 dB ниже 60 Hz.
 
 Wi-Fi:
 
@@ -193,10 +213,8 @@ Wi-Fi:
 wifi
 ssid1
 ssid1 HomeWiFi
-ssid1=HomeWiFi
 pass1
 pass1 myPassword
-pass1=myPassword
 ```
 
 ## Пример `info`
@@ -263,7 +281,7 @@ https://streaming.nrjaudio.fm/ouvfydoarp52
 
 ### Громкость VS1053 не линейная
 
-У VS1053 громкость задаётся не процентами, а ослаблением. Поэтому шкала `vol=0..100` пересчитывается так, чтобы `vol=30` было нормальной стартовой громкостью, а не почти тишиной.
+У VS1053 громкость задаётся не процентами, а ослаблением. Поэтому шкала `volume 0..100` пересчитывается так, чтобы `volume 30` было нормальной стартовой громкостью, а не почти тишиной.
 
 ## Сборка
 

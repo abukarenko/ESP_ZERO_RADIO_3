@@ -10,6 +10,7 @@
 #include <SD.h>
 
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <freertos/stream_buffer.h>
 
@@ -37,6 +38,7 @@ Preferences wifiPrefs;
 Preferences radioPrefs;
 String wifiSsids[WIFI_SLOT_COUNT];
 String wifiPasses[WIFI_SLOT_COUNT];
+String lastConnectedWifiSsid;
 uint8_t activeWifiSlot = 0;
 
 // ---------- OLED ----------
@@ -86,14 +88,19 @@ Station directStation;
 uint8_t currentStation = 0;
 bool isDirectStation = false;
 uint8_t volumeLevel = 30;  // 0 = mute, 100 = maximum
-uint8_t bassLevel = 0;     // 0 = flat, 100 = maximum boost
-uint8_t trebleLevel = 50;  // 50 = flat, 0..100 = -12..+10.5 dB
+uint8_t bassLevel = 0;     // 0 = flat, 100 = +15 dB; VS1053 cannot cut bass
+uint8_t trebleLevel = 0;   // 0 = flat, 100 = +10.5 dB
+bool debugEnabled = false;
+uint8_t volumeBeforeRadioMute = 30;
+bool radioMuted = false;
 
 WiFiClient radioHttpClient;
 WiFiClientSecure radioHttpsClient;
 Client *radioClient = &radioHttpClient;
 StreamBufferHandle_t audioBuffer = nullptr;
 TaskHandle_t audioTaskHandle = nullptr;
+TaskHandle_t serialTaskHandle = nullptr;
+SemaphoreHandle_t vs1053Mutex = nullptr;
 bool isPlaying = false;
 bool playbackRequested = false;
 uint32_t bytesReceived = 0;
@@ -127,6 +134,7 @@ size_t serialLineLength = 0;
 
 void readSerialCommands();
 void trimInPlace(char *text);
+void applyAudioSettings(const char *changedControl = nullptr);
 
 Station &activeStation() {
   return isDirectStation ? directStation : stations[currentStation];
@@ -435,9 +443,11 @@ void processIcyMetadataBlock(const char *metadata, size_t length) {
 void sendAudioToBuffer(const uint8_t *data, size_t length) {
   size_t sent = 0;
   while (isPlaying && sent < length) {
-    const size_t written = xStreamBufferSend(audioBuffer, data + sent, length - sent, pdMS_TO_TICKS(100));
-    readSerialCommands();
-    if (written == 0) continue;
+    const size_t written = xStreamBufferSend(audioBuffer, data + sent, length - sent, pdMS_TO_TICKS(5));
+    if (written == 0) {
+      vTaskDelay(1);
+      continue;
+    }
     sent += written;
   }
 }
@@ -478,6 +488,15 @@ void loadWiFiCredentials() {
 
   activeWifiSlot = wifiPrefs.getUChar("active", 0);
   if (activeWifiSlot >= WIFI_SLOT_COUNT) activeWifiSlot = 0;
+  lastConnectedWifiSsid = wifiPrefs.getString("last_ssid", "");
+  if (!lastConnectedWifiSsid.isEmpty()) {
+    for (uint8_t i = 0; i < WIFI_SLOT_COUNT; ++i) {
+      if (wifiSsids[i] == lastConnectedWifiSsid) {
+        activeWifiSlot = i;
+        break;
+      }
+    }
+  }
 
   if (wifiSsids[0].isEmpty() && strlen(WIFI_SSID) > 0) {
     wifiSsids[0] = WIFI_SSID;
@@ -495,6 +514,8 @@ void saveActiveWiFiSlot(uint8_t slot) {
   if (slot >= WIFI_SLOT_COUNT) return;
   activeWifiSlot = slot;
   wifiPrefs.putUChar("active", activeWifiSlot);
+  lastConnectedWifiSsid = wifiSsids[slot];
+  wifiPrefs.putString("last_ssid", lastConnectedWifiSsid);
 }
 
 void printWiFiCredentials() {
@@ -684,6 +705,11 @@ bool connectStream() {
 }
 
 void stopPlayback() {
+  if (radioMuted) {
+    volumeLevel = volumeBeforeRadioMute;
+    radioMuted = false;
+    applyAudioSettings();
+  }
   playbackPaused = false;
   playbackRequested = false;
   isPlaying = false;
@@ -708,8 +734,16 @@ void vs1053Task(void *) {
   while (true) {
     const size_t count = xStreamBufferReceive(audioBuffer, chunk, sizeof(chunk), pdMS_TO_TICKS(100));
     if (count == 0) continue;
-    while (!musicPlayer.readyForData()) vTaskDelay(1);
-    musicPlayer.playData(chunk, count);
+    bool played = false;
+    while (!played) {
+      while (!musicPlayer.readyForData()) vTaskDelay(1);
+      xSemaphoreTake(vs1053Mutex, portMAX_DELAY);
+      if (musicPlayer.readyForData()) {
+        musicPlayer.playData(chunk, count);
+        played = true;
+      }
+      xSemaphoreGive(vs1053Mutex);
+    }
     bytesPlayed += count;
   }
 }
@@ -717,6 +751,18 @@ void vs1053Task(void *) {
 void startAudioTask() {
   if (audioTaskHandle) return;
   xTaskCreate(vs1053Task, "vs1053Task", 4096, nullptr, 2, &audioTaskHandle);
+}
+
+void serialTask(void *) {
+  while (true) {
+    readSerialCommands();
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+void startSerialTask() {
+  if (serialTaskHandle) return;
+  xTaskCreatePinnedToCore(serialTask, "serialTask", 4096, nullptr, 2, &serialTaskHandle, ARDUINO_RUNNING_CORE);
 }
 
 void readStreamToBuffer() {
@@ -762,7 +808,6 @@ void readStreamToBuffer() {
           icyMetaBytesRead = 0;
           bytesUntilMeta = icyMetaInterval;
         }
-        readSerialCommands();
         continue;
       }
 
@@ -786,48 +831,63 @@ void readStreamToBuffer() {
   }
 }
 
-void applyAudioSettings() {
+void applyAudioSettings(const char *changedControl) {
   // VS1053 uses 0.5 dB attenuation steps: 0 is maximum volume and 255 is mute.
   // Convert the user percentage to amplitude first, so 50% is about -6 dB,
   // not an almost inaudible midpoint of the chip's 0..127.5 dB range.
   const uint8_t chipVolume = volumeLevel == 0
                                  ? 255
                                  : static_cast<uint8_t>(roundf(-40.0f * log10f(volumeLevel / 100.0f)));
-  musicPlayer.setVolume(chipVolume, chipVolume);
-
-  const uint8_t bassAmplitude = (static_cast<uint16_t>(bassLevel) * 15 + 50) / 100;
-  const int8_t trebleAmplitude = static_cast<int8_t>((static_cast<int>(trebleLevel) * 15 + 50) / 100) - 8;
+  // SCI_BASS has no negative bass setting: amplitude 0 is flat and 1..15 is
+  // +1..+15 dB. Map the complete 0..100 user scale to that range.
+  const uint8_t bassAmplitude = static_cast<uint8_t>((static_cast<uint16_t>(bassLevel) * 15 + 50) / 100);
+  const int8_t trebleAmplitude = static_cast<int8_t>((static_cast<uint16_t>(trebleLevel) * 7 + 50) / 100);
   const uint8_t bassRegister = (bassAmplitude << 4) | 6;  // boost below 60 Hz
   const uint8_t trebleRegister = (static_cast<uint8_t>(trebleAmplitude) & 0x0F) << 4 | 8; // from 8 kHz
-  musicPlayer.sciWrite(VS1053_REG_BASS, (static_cast<uint16_t>(trebleRegister) << 8) | bassRegister);
+
+  const uint16_t volumeRegister = (static_cast<uint16_t>(chipVolume) << 8) | chipVolume;
+  const uint16_t toneRegister = (static_cast<uint16_t>(trebleRegister) << 8) | bassRegister;
+
+  xSemaphoreTake(vs1053Mutex, portMAX_DELAY);
+  musicPlayer.setVolume(chipVolume, chipVolume);
+  musicPlayer.sciWrite(VS1053_REG_BASS, toneRegister);
+  xSemaphoreGive(vs1053Mutex);
+
+  if (!debugEnabled || !changedControl) return;
+  if (strcmp(changedControl, "volume") == 0 || strcmp(changedControl, "vol") == 0) {
+    Serial.printf("debug volume %u SCI_VOL=0x%04X attenuation=%.1f dB\r\n",
+                  volumeLevel, volumeRegister, chipVolume * 0.5f);
+  } else {
+    Serial.printf("debug bass %u treble %u SCI_BASS=0x%04X (bass=%u dB, treble=%d x 1.5 dB; treble=0x%02X bass=0x%02X)\r\n",
+                  bassLevel, trebleLevel, toneRegister, bassAmplitude, trebleAmplitude, trebleRegister, bassRegister);
+  }
 }
 
 void printHelp() {
   Serial.println("Commands:");
-  Serial.println("  help");
-  Serial.println("  info");
-  Serial.println("  meta");
-  Serial.println("  sd  (show microSD status and root files)");
-  Serial.println("  mp3 <file.mp3>  (play MP3 file from microSD)");
-  Serial.println("  playf <track number>  (play MP3 from the sd list)");
-  Serial.println("  set <1..64> <station name> : <http(s)://url>");
-  Serial.println("      (the reverse URL : name order also works)");
-  Serial.println("  play [1..64]");
-  Serial.println("  pu <http(s)://url>  (play URL without saving it)");
-  Serial.println("  per, per 0, per 1  (show/disable/enable progress)");
-  Serial.println("  pause");
-  Serial.println("  resume");
-  Serial.println("  stop");
-  Serial.println("  restart");
-  Serial.println("  wifi  (show saved WiFi accounts)");
-  Serial.println("  wifi stop  (turn WiFi off)");
-  Serial.println("  wifi start  (turn WiFi on)");
-  Serial.println("  ssid1 <name>, ssid2 <name>, ssid3 <name>");
-  Serial.println("  pass1 <password>, pass2 <password>, pass3 <password>");
-  Serial.println("  vol=<0..100>, vol+, vol-");
-  Serial.println("  bass=<0..100>, bass+, bass-");
-  Serial.println("  trebl=<0..100>, trebl+, trebl-");
-  Serial.println("  stations (show configured slots)");
+  Serial.println("  help                         show this command list");
+  Serial.println("  info                         show player, buffer and WiFi status");
+  Serial.println("  meta                         show current stream title");
+  Serial.println("  sd                           show microSD status and MP3 files");
+  Serial.println("  mp3 <file.mp3>               play an SD file by name or path");
+  Serial.println("  play <track number>          play an MP3 by its number from sd");
+  Serial.println("  set <1..64> <name> : <url>   save a radio station (URL:name also works)");
+  Serial.println("  slot [1..64]                 play a saved radio station");
+  Serial.println("  url <http(s)://url>          play a direct stream without saving it");
+  Serial.println("  pause                        SD: pause; radio: mute at volume 2");
+  Serial.println("  resume                       SD: continue; radio: restore volume");
+  Serial.println("  stop                         stop SD playback or radio stream");
+  Serial.println("  per | per 0 | per 1          show | disable | enable progress output");
+  Serial.println("  stations                     list saved station slots");
+  Serial.println("  wifi                         list saved WiFi accounts");
+  Serial.println("  wifi start | wifi stop        connect or turn WiFi off");
+  Serial.println("  ssid1 <name>                 set WiFi name (slots 1..3)");
+  Serial.println("  pass1 <password>             set WiFi password (slots 1..3)");
+  Serial.println("  volume <0..100> | volume +|- set volume (vol is an alias)");
+  Serial.println("  bass <0..100> | bass +|-     0=flat, 100=+15 dB at 60 Hz");
+  Serial.println("  treble <0..100> | treble +|- 0=flat, 100=+10.5 dB at 8 kHz");
+  Serial.println("  debug 0 | debug 1            hide or show VS1053 register writes");
+  Serial.println("  restart                      reboot the ESP32");
 }
 
 void printInfo() {
@@ -1350,7 +1410,6 @@ void readSDFileToBuffer() {
     if (count > 0) {
       bytesReceived += count;
       sendAudioToBuffer(sdBuffer, static_cast<size_t>(count));
-      readSerialCommands();
       continue;
     }
 
@@ -1389,14 +1448,13 @@ void pausePlayback() {
   }
 
   if (isPlaying || playbackRequested) {
+    volumeBeforeRadioMute = volumeLevel;
+    volumeLevel = 2;
+    radioMuted = true;
     playbackPaused = true;
-    isPlaying = false;
-    playbackRequested = false;
-    radioHttpClient.stop();
-    radioHttpsClient.stop();
-    xStreamBufferReset(audioBuffer);
-    displayCurrentStation("PAUSED");
-    Serial.println("Radio paused");
+    applyAudioSettings("volume");
+    displayCurrentStation("MUTED");
+    Serial.printf("Radio muted: volume 2 (saved %u)\r\n", volumeBeforeRadioMute);
     return;
   }
 
@@ -1413,8 +1471,18 @@ void resumePlayback() {
     return;
   }
 
+  if (radioMuted) {
+    volumeLevel = volumeBeforeRadioMute;
+    radioMuted = false;
+    playbackPaused = false;
+    applyAudioSettings("volume");
+    displayCurrentStation("PLAYING");
+    Serial.printf("Radio volume restored: %u\r\n", volumeLevel);
+    return;
+  }
+
   if (!activeStation().url[0]) {
-    Serial.println("No radio station selected. Use play <n> or pu <url> first.");
+    Serial.println("No radio station selected. Use slot <n> or url <url> first.");
     return;
   }
 
@@ -1427,23 +1495,26 @@ void resumePlayback() {
 bool setLevelCommand(const String &command, const char *name, uint8_t &level) {
   const String prefix(name);
   if (!command.startsWith(prefix)) return false;
-  const String value = command.substring(prefix.length());
+  if (command.length() > prefix.length() && !isspace(static_cast<unsigned char>(command.charAt(prefix.length())))) return false;
+
+  String value = command.substring(prefix.length());
+  value.trim();
   if (value.length() == 0) {
-    Serial.printf("%s=%u\r\n", name, level);
+    Serial.printf("%s %u\r\n", name, level);
     return true;
   }
   if (value == "+") level = min(100, level + 5);
   else if (value == "-") level = max(0, level - 5);
-  else if (value.startsWith("=")) {
-    const long parsed = value.substring(1).toInt();
-    if (parsed < 0 || parsed > 100 || String(parsed) != value.substring(1)) {
+  else {
+    const long parsed = value.toInt();
+    if (parsed < 0 || parsed > 100 || String(parsed) != value) {
       Serial.printf("%s must be in range 0..100\r\n", name);
       return true;
     }
     level = static_cast<uint8_t>(parsed);
-  } else return false;
-  applyAudioSettings();
-  Serial.printf("%s = %u\r\n", name, level);
+  }
+  applyAudioSettings(name);
+  Serial.printf("%s %u\r\n", name, level);
   return true;
 }
 
@@ -1451,7 +1522,7 @@ bool parseWiFiCommandSlot(const String &command, const char *prefix, uint8_t &sl
   if (!command.startsWith(prefix) || command.length() < 5) return false;
   const char slotChar = command.charAt(4);
   if (slotChar < '1' || slotChar > '3') return false;
-  if (command.length() > 5 && command.charAt(5) != ' ' && command.charAt(5) != '=') return false;
+  if (command.length() > 5 && !isspace(static_cast<unsigned char>(command.charAt(5)))) return false;
   slot = static_cast<uint8_t>(slotChar - '1');
   return true;
 }
@@ -1499,7 +1570,7 @@ bool processWiFiCommand(char *line, const String &command) {
   if (!isSsid && !isPass) return false;
 
   char *value = line + 5;
-  while (*value == ' ' || *value == '=') ++value;
+  while (*value == ' ') ++value;
   trimInPlace(value);
 
   if (isSsid) {
@@ -1616,9 +1687,20 @@ void processCommand(char *line) {
     ESP.restart();
     return;
   }
+  if (command == "debug" || command == "debug 0" || command == "debug 1") {
+    if (command.length() > 5) debugEnabled = command == "debug 1";
+    Serial.printf("debug %u\r\n", debugEnabled ? 1 : 0);
+    return;
+  }
+  if (command.startsWith("debug")) {
+    Serial.println("Usage: debug 0 or debug 1");
+    return;
+  }
 
-  if (setLevelCommand(command, "vol", volumeLevel) ||
+  if (setLevelCommand(command, "volume", volumeLevel) ||
+      setLevelCommand(command, "vol", volumeLevel) ||
       setLevelCommand(command, "bass", bassLevel) ||
+      setLevelCommand(command, "treble", trebleLevel) ||
       setLevelCommand(command, "trebl", trebleLevel)) return;
 
   if (command.startsWith("set ")) {
@@ -1626,24 +1708,25 @@ void processCommand(char *line) {
     return;
   }
 
-  if (command.startsWith("playf ")) {
+  if (command.startsWith("play ") || command.startsWith("playf ")) {
     char *value = line + 6;
+    if (command.startsWith("play ")) value = line + 5;
     trimInPlace(value);
     char *end = nullptr;
     const long track = strtol(value, &end, 10);
     if (value[0] == '\0' || *end != '\0' || track < 1 || track > 999) {
-      Serial.println("Usage: playf <track number>");
+      Serial.println("Usage: play <track number>");
       return;
     }
     startSDMP3PlaybackByIndex(static_cast<uint16_t>(track));
     return;
   }
 
-  if (command == "play" || command.startsWith("play ")) {
+  if (command == "slot" || command.startsWith("slot ")) {
     if (command.length() > 4) {
       const long slot = command.substring(5).toInt();
       if (slot < 1 || slot > STATION_COUNT || stations[slot - 1].url[0] == '\0') {
-        Serial.println("Usage: play [configured station 1..64]");
+        Serial.println("Usage: slot [configured station 1..64]");
         return;
       }
       currentStation = static_cast<uint8_t>(slot - 1);
@@ -1660,14 +1743,14 @@ void processCommand(char *line) {
     return;
   }
 
-  if (command.startsWith("pu ")) {
-    char *url = line + 3;
+  if (command.startsWith("url ") || command.startsWith("pu ")) {
+    char *url = command.startsWith("url ") ? line + 4 : line + 3;
     trimInPlace(url);
     char host[96], path[STATION_URL_LEN];
     uint16_t port;
   bool useHttps = false;
     if (!parseStreamUrl(url, host, sizeof(host), port, path, sizeof(path), useHttps)) {
-      Serial.println("Usage: pu <http(s)://host[:port]/path>");
+      Serial.println("Usage: url <http(s)://host[:port]/path>");
       return;
     }
     if (sdFilePlayback) stopPlayback();
@@ -1694,6 +1777,7 @@ void readSerialCommands() {
     if (character == '\n') {
       serialLine[serialLineLength] = '\0';
       processCommand(serialLine);
+      Serial.flush();
       serialLineLength = 0;
     } else if (serialLineLength < sizeof(serialLine) - 1) {
       serialLine[serialLineLength++] = character;
@@ -1727,6 +1811,13 @@ void setup() {
     while (true) delay(1000);
   }
 
+  vs1053Mutex = xSemaphoreCreateMutex();
+  if (!vs1053Mutex) {
+    Serial.println("VS1053 mutex creation failed");
+    displayStatus("VS1053 ERROR", "No mutex");
+    while (true) delay(1000);
+  }
+
   audioBuffer = xStreamBufferCreate(AUDIO_BUFFER_SIZE, VS1053_CHUNK_SIZE);
   if (!audioBuffer) {
     Serial.println("Audio buffer creation failed");
@@ -1752,6 +1843,7 @@ void setup() {
   }
   applyAudioSettings();
   printHelp();
+  startSerialTask();
 
   playbackRequested = true;
   if (connectWiFi() && connectStream()) startAudioTask();
@@ -1759,7 +1851,6 @@ void setup() {
 }
 
 void loop() {
-  readSerialCommands();
   if (sdFilePlayback) {
     readSDFileToBuffer();
     printSDPlaybackProgress();
