@@ -1,4 +1,4 @@
-﻿#include <Arduino.h>
+#include <Arduino.h>
 #include <math.h>
 #include <SPI.h>
 #include <Wire.h>
@@ -50,7 +50,7 @@ uint8_t activeWifiSlot = 0;
 
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 
-const uint8_t OLED_LINE_Y[] = {0, 18, 27, 36};
+const uint8_t OLED_LINE_Y[] = {3, 16, 26, 42};
 
 // ---------- VS1053 ----------
 #define VS1053_MISO 10
@@ -73,6 +73,7 @@ constexpr size_t VS1053_CHUNK_SIZE = 32;
 constexpr size_t SERIAL_LINE_LEN = 384;
 constexpr size_t META_TITLE_LEN = 128;
 constexpr size_t META_BUFFER_LEN = 512;
+constexpr size_t ICY_FIELD_LEN = 128;
 constexpr const char *STATIONS_FILE = "/stations.dat";
 constexpr const char *STATIONS_TEMP_FILE = "/stations.tmp";
 constexpr uint32_t STATIONS_FILE_MAGIC = 0x52534432;  // "RSD2"
@@ -90,6 +91,7 @@ bool isDirectStation = false;
 uint8_t volumeLevel = 30;  // 0 = mute, 100 = maximum
 uint8_t bassLevel = 0;     // 0 = flat, 100 = +15 dB; VS1053 cannot cut bass
 uint8_t trebleLevel = 0;   // 0 = flat, 100 = +10.5 dB
+uint16_t toneRegisterValue = 0;
 bool debugEnabled = false;
 uint8_t volumeBeforeRadioMute = 30;
 bool radioMuted = false;
@@ -122,6 +124,14 @@ char sdAudioFileName[96] = {};
 char sdTrackTitle[META_TITLE_LEN] = {};
 char sdTrackArtist[META_TITLE_LEN] = {};
 char currentMetaTitle[META_TITLE_LEN] = {};
+char icyName[ICY_FIELD_LEN] = {};
+char icyGenre[ICY_FIELD_LEN] = {};
+char icyUrl[STATION_URL_LEN] = {};
+char icyPub[16] = {};
+char icyDescription[ICY_FIELD_LEN] = {};
+char icySampleRate[24] = {};
+char icyAudioInfo[ICY_FIELD_LEN] = {};
+char coverArtUrl[STATION_URL_LEN] = {};
 char icyMetaBuffer[META_BUFFER_LEN] = {};
 uint16_t icyMetaBytesExpected = 0;
 uint16_t icyMetaBytesRead = 0;
@@ -396,10 +406,109 @@ void printMeta() {
   Serial.printf("meta=%s\r\n", currentMetaTitle[0] ? currentMetaTitle : "<none>");
 }
 
+void clearIcyExtendedMetadata() {
+  icyName[0] = '\0';
+  icyGenre[0] = '\0';
+  icyUrl[0] = '\0';
+  icyPub[0] = '\0';
+  icyDescription[0] = '\0';
+  icySampleRate[0] = '\0';
+  icyAudioInfo[0] = '\0';
+  coverArtUrl[0] = '\0';
+}
+
 void clearMetadata() {
   currentMetaTitle[0] = '\0';
   icyMetaInterval = 0;
   bytesUntilMeta = 0;
+  clearIcyExtendedMetadata();
+}
+
+void printMetaExt() {
+  Serial.printf("icy-name=%s\r\n", icyName[0] ? icyName : "<none>");
+  Serial.printf("icy-genre=%s\r\n", icyGenre[0] ? icyGenre : "<none>");
+  Serial.printf("icy-url=%s\r\n", icyUrl[0] ? icyUrl : "<none>");
+  if (!sdFilePlayback && currentBitrateKbps > 0) Serial.printf("icy-br=%u\r\n", currentBitrateKbps);
+  else Serial.println("icy-br=<unknown>");
+  Serial.printf("icy-pub=%s\r\n", icyPub[0] ? icyPub : "<none>");
+  Serial.printf("icy-metaint=%lu\r\n", static_cast<unsigned long>(icyMetaInterval));
+  Serial.printf("icy-description=%s\r\n", icyDescription[0] ? icyDescription : "<none>");
+  Serial.printf("icy-sr=%s\r\n", icySampleRate[0] ? icySampleRate : "<none>");
+  Serial.printf("icy-audio-info=%s\r\n", icyAudioInfo[0] ? icyAudioInfo : "<none>");
+  Serial.printf("cover=%s\r\n", coverArtUrl[0] ? coverArtUrl : "<none>");
+}
+
+void copyHeaderValue(const String &line, const char *prefix, char *dest, size_t destSize) {
+  String value = line.substring(strlen(prefix));
+  value.trim();
+  snprintf(dest, destSize, "%s", value.c_str());
+}
+
+void processIcyHeaderLine(const String &line, const String &lowerLine) {
+  if (lowerLine.startsWith("icy-name:")) copyHeaderValue(line, "icy-name:", icyName, sizeof(icyName));
+  else if (lowerLine.startsWith("icy-genre:")) copyHeaderValue(line, "icy-genre:", icyGenre, sizeof(icyGenre));
+  else if (lowerLine.startsWith("icy-url:")) copyHeaderValue(line, "icy-url:", icyUrl, sizeof(icyUrl));
+  else if (lowerLine.startsWith("icy-pub:")) copyHeaderValue(line, "icy-pub:", icyPub, sizeof(icyPub));
+  else if (lowerLine.startsWith("icy-description:")) copyHeaderValue(line, "icy-description:", icyDescription, sizeof(icyDescription));
+  else if (lowerLine.startsWith("icy-sr:")) copyHeaderValue(line, "icy-sr:", icySampleRate, sizeof(icySampleRate));
+  else if (lowerLine.startsWith("icy-audio-info:")) copyHeaderValue(line, "icy-audio-info:", icyAudioInfo, sizeof(icyAudioInfo));
+}
+
+bool extractMetadataValue(const char *metadata, const char *name, char *dest, size_t destSize) {
+  if (!metadata || !name || !dest || destSize == 0) return false;
+
+  char prefix[32];
+  for (const char quote : {'\'', '"'}) {
+    snprintf(prefix, sizeof(prefix), "%s=%c", name, quote);
+    const char *begin = strcasestr(metadata, prefix);
+    if (!begin) continue;
+
+    begin += strlen(prefix);
+    const char *end = strchr(begin, quote);
+    const size_t length = min(destSize - 1, end ? static_cast<size_t>(end - begin) : strlen(begin));
+    memcpy(dest, begin, length);
+    dest[length] = '\0';
+    trimInPlace(dest);
+    return dest[0] != '\0';
+  }
+
+  return false;
+}
+
+bool isImageUrl(const char *url) {
+  if (!url || (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)) return false;
+
+  const char *query = strchr(url, '?');
+  const char *end = query ? query : url + strlen(url);
+  const char *dot = nullptr;
+  for (const char *cursor = url; cursor < end; ++cursor) {
+    if (*cursor == '.') dot = cursor;
+  }
+  if (!dot) return false;
+
+  const size_t extLen = static_cast<size_t>(end - dot);
+  return (extLen == 4 && strncasecmp(dot, ".jpg", extLen) == 0) ||
+         (extLen == 5 && strncasecmp(dot, ".jpeg", extLen) == 0) ||
+         (extLen == 4 && strncasecmp(dot, ".png", extLen) == 0) ||
+         (extLen == 5 && strncasecmp(dot, ".webp", extLen) == 0);
+}
+
+void updateCoverArtUrlFromMetadata(const char *metadata) {
+  static const char *const candidates[] = {
+      "CoverArtUrl", "CoverArtURL", "AlbumArtUrl", "AlbumArtURL",
+      "ArtworkUrl", "ArtworkURL", "ImageUrl", "ImageURL"};
+
+  char found[STATION_URL_LEN];
+  for (const char *candidate : candidates) {
+    if (extractMetadataValue(metadata, candidate, found, sizeof(found))) {
+      snprintf(coverArtUrl, sizeof(coverArtUrl), "%s", found);
+      return;
+    }
+  }
+
+  if (extractMetadataValue(metadata, "StreamUrl", found, sizeof(found)) && isImageUrl(found)) {
+    snprintf(coverArtUrl, sizeof(coverArtUrl), "%s", found);
+  }
 }
 
 void updateMetaTitle(const char *title) {
@@ -414,6 +523,8 @@ void updateMetaTitle(const char *title) {
 }
 
 void processIcyMetadata(const char *metadata) {
+  updateCoverArtUrlFromMetadata(metadata);
+
   const char *key = strstr(metadata, "StreamTitle='");
   if (!key) key = strstr(metadata, "StreamTitle=\"");
   if (!key) return;
@@ -670,6 +781,7 @@ bool connectStream() {
     }
     String lowerLine = line;
     lowerLine.toLowerCase();
+    processIcyHeaderLine(line, lowerLine);
     if (lowerLine.startsWith("icy-metaint:")) {
       icyMetaInterval = static_cast<uint32_t>(lowerLine.substring(12).toInt());
       bytesUntilMeta = icyMetaInterval;
@@ -847,6 +959,7 @@ void applyAudioSettings(const char *changedControl) {
 
   const uint16_t volumeRegister = (static_cast<uint16_t>(chipVolume) << 8) | chipVolume;
   const uint16_t toneRegister = (static_cast<uint16_t>(trebleRegister) << 8) | bassRegister;
+  toneRegisterValue = toneRegister;
 
   xSemaphoreTake(vs1053Mutex, portMAX_DELAY);
   musicPlayer.setVolume(chipVolume, chipVolume);
@@ -868,6 +981,7 @@ void printHelp() {
   Serial.println("  help                         show this command list");
   Serial.println("  info                         show player, buffer and WiFi status");
   Serial.println("  meta                         show current stream title");
+  Serial.println("  metaext                      show extended ICY stream headers");
   Serial.println("  sd                           show microSD status and MP3 files");
   Serial.println("  mp3 <file.mp3>               play an SD file by name or path");
   Serial.println("  play <track number>          play an MP3 by its number from sd");
@@ -901,6 +1015,7 @@ void printInfo() {
   Serial.printf("vol=%u\r\n", volumeLevel);
   Serial.printf("bass=%u\r\n", bassLevel);
   Serial.printf("trebl=%u\r\n", trebleLevel);
+  Serial.printf("tone_reg=0x%04X\r\n", toneRegisterValue);
   Serial.printf("per_auto=%u\r\n", progressAutoPrint ? 1 : 0);
   Serial.printf("wifi=%s\r\n", wifiManuallyStopped ? "off" : (WiFi.status() == WL_CONNECTED ? "connected" : "disconnected"));
   Serial.printf("wifi_slot=%u\r\n", activeWifiSlot + 1);
@@ -922,7 +1037,7 @@ void printInfo() {
 
 void printStations() {
   for (size_t i = 0; i < STATION_COUNT; ++i) {
-    if (stations[i].url[0]) Serial.printf("%2u. %s вЂ” %s\r\n", i + 1, stations[i].name, stations[i].url);
+    if (stations[i].url[0]) Serial.printf("%2u. %s — %s\r\n", i + 1, stations[i].name, stations[i].url);
   }
 }
 
@@ -1514,7 +1629,11 @@ bool setLevelCommand(const String &command, const char *name, uint8_t &level) {
     level = static_cast<uint8_t>(parsed);
   }
   applyAudioSettings(name);
-  Serial.printf("%s %u\r\n", name, level);
+  if (strcmp(name, "bass") == 0 || strcmp(name, "treble") == 0 || strcmp(name, "trebl") == 0) {
+    Serial.printf("%s %u tone_reg=0x%04X\r\n", name, level, toneRegisterValue);
+  } else {
+    Serial.printf("%s %u\r\n", name, level);
+  }
   return true;
 }
 
@@ -1658,6 +1777,7 @@ void processCommand(char *line) {
   if (command == "help") { printHelp(); return; }
   if (command == "info") { printInfo(); return; }
   if (command == "meta") { printMeta(); return; }
+  if (command == "metaext") { printMetaExt(); return; }
   if (command == "sd") { printSDInfo(); return; }
   if (command == "set") { printFreeStationSlots(); return; }
   if (command == "stations") { printStations(); return; }
@@ -1731,7 +1851,7 @@ void processCommand(char *line) {
       }
       currentStation = static_cast<uint8_t>(slot - 1);
     }
-    if (sdFilePlayback) stopPlayback();
+    if (sdFilePlayback || isPlaying || playbackRequested || playbackPaused) stopPlayback();
     if (!stations[currentStation].url[0]) {
       Serial.println("No station selected. Use set first.");
       return;
@@ -1753,7 +1873,7 @@ void processCommand(char *line) {
       Serial.println("Usage: url <http(s)://host[:port]/path>");
       return;
     }
-    if (sdFilePlayback) stopPlayback();
+    if (sdFilePlayback || isPlaying || playbackRequested || playbackPaused) stopPlayback();
     snprintf(directStation.url, sizeof(directStation.url), "%s", url);
     snprintf(directStation.name, sizeof(directStation.name), "%s", host);
     isDirectStation = true;
@@ -1867,10 +1987,5 @@ void loop() {
   }
   vTaskDelay(1);
 }
-
-
-
-
-
 
 
