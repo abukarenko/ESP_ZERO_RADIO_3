@@ -1,0 +1,181 @@
+﻿#include "VS1053.h"
+#include "WiFiRadio.h"
+
+
+void sendAudioToBuffer(const uint8_t *data, size_t length) {
+  size_t sent = 0;
+  while (isPlaying && sent < length) {
+    const size_t written = xStreamBufferSend(audioBuffer, data + sent, length - sent, pdMS_TO_TICKS(5));
+    if (written == 0) {
+      vTaskDelay(1);
+      continue;
+    }
+    sent += written;
+  }
+
+}
+
+void vs1053Task(void *) {
+  uint8_t chunk[VS1053_CHUNK_SIZE];
+  while (true) {
+    const size_t count = xStreamBufferReceive(audioBuffer, chunk, sizeof(chunk), pdMS_TO_TICKS(100));
+    if (count == 0) continue;
+    bool played = false;
+    while (!played) {
+      while (!musicPlayer.readyForData()) vTaskDelay(1);
+      xSemaphoreTake(vs1053Mutex, portMAX_DELAY);
+      if (musicPlayer.readyForData()) {
+        musicPlayer.playData(chunk, count);
+        played = true;
+      }
+      xSemaphoreGive(vs1053Mutex);
+    }
+    bytesPlayed += count;
+  }
+}
+
+void startAudioTask() {
+  if (audioTaskHandle) return;
+  xTaskCreate(vs1053Task, "vs1053Task", 4096, nullptr, 2, &audioTaskHandle);
+}
+
+
+void applyAudioSettings(const char *changedControl) {
+  // VS1053 uses 0.5 dB attenuation steps: 0 is maximum volume and 255 is mute.
+  // Convert the user percentage to amplitude first, so 50% is about -6 dB,
+  // not an almost inaudible midpoint of the chip's 0..127.5 dB range.
+  const uint8_t chipVolume = volumeLevel == 0
+                                 ? 255
+                                 : static_cast<uint8_t>(roundf(-40.0f * log10f(volumeLevel / 100.0f)));
+  // SCI_BASS has no negative bass setting: amplitude 0 is flat and 1..15 is
+  // +1..+15 dB. Map the complete 0..100 user scale to that range.
+  const uint8_t bassAmplitude = static_cast<uint8_t>((static_cast<uint16_t>(bassLevel) * 15 + 50) / 100);
+  const int8_t trebleAmplitude = static_cast<int8_t>((static_cast<uint16_t>(trebleLevel) * 7 + 50) / 100);
+  const uint8_t bassRegister = (bassAmplitude << 4) | 6;  // boost below 60 Hz
+  const uint8_t trebleRegister = (static_cast<uint8_t>(trebleAmplitude) & 0x0F) << 4 | 8; // from 8 kHz
+
+  const uint16_t volumeRegister = (static_cast<uint16_t>(chipVolume) << 8) | chipVolume;
+  const uint16_t toneRegister = (static_cast<uint16_t>(trebleRegister) << 8) | bassRegister;
+
+  xSemaphoreTake(vs1053Mutex, portMAX_DELAY);
+  musicPlayer.setVolume(chipVolume, chipVolume);
+  musicPlayer.sciWrite(VS1053_REG_BASS, toneRegister);
+  xSemaphoreGive(vs1053Mutex);
+
+  if (!debugEnabled || !changedControl) return;
+  if (strcmp(changedControl, "volume") == 0 || strcmp(changedControl, "vol") == 0) {
+    Serial.printf("debug volume %u SCI_VOL=0x%04X attenuation=%.1f dB\r\n",
+                  volumeLevel, volumeRegister, chipVolume * 0.5f);
+  } else {
+    Serial.printf("debug bass %u treble %u SCI_BASS=0x%04X (bass=%u dB, treble=%d x 1.5 dB; treble=0x%02X bass=0x%02X)\r\n",
+                  bassLevel, trebleLevel, toneRegister, bassAmplitude, trebleAmplitude, trebleRegister, bassRegister);
+  }
+}
+
+void resetVS1053AudioDecoder() {
+  xSemaphoreTake(vs1053Mutex, portMAX_DELAY);
+  musicPlayer.softReset();
+  delay(100);
+  xSemaphoreGive(vs1053Mutex);
+  applyAudioSettings();
+}
+
+void loadVS1053UserCode(const uint16_t *plugin, uint16_t pluginSize) {
+  uint16_t i = 0;
+  while (i < pluginSize) {
+    uint16_t addr = pgm_read_word(plugin + i++);
+    uint16_t n = pgm_read_word(plugin + i++);
+    if (n & 0x8000U) {
+      n &= 0x7FFF;
+      const uint16_t val = pgm_read_word(plugin + i++);
+      while (n--) musicPlayer.sciWrite(addr, val);
+    } else {
+      while (n--) musicPlayer.sciWrite(addr, pgm_read_word(plugin + i++));
+    }
+  }
+}
+
+bool beginRealtimeMIDI() {
+  stopPlayback();
+
+  xSemaphoreTake(vs1053Mutex, portMAX_DELAY);
+  musicPlayer.softReset();
+  delay(100);
+  loadVS1053UserCode(MIDI1053, MIDI1053_SIZE);
+  musicPlayer.sciWrite(VS1053_SCI_AIADDR, 0x50);
+  delay(500);
+  const uint16_t audata = musicPlayer.sciRead(VS1053_REG_AUDATA);
+  xSemaphoreGive(vs1053Mutex);
+  applyAudioSettings();
+
+  Serial.printf("midi_audata=0x%04X\r\n", audata);
+  return audata == 0xAC45;
+}
+
+bool prepareRealtimeMIDI() {
+
+  xSemaphoreTake(vs1053Mutex, portMAX_DELAY);
+  musicPlayer.softReset();
+  delay(100);
+  loadVS1053UserCode(MIDI1053, MIDI1053_SIZE);
+  musicPlayer.sciWrite(VS1053_SCI_AIADDR, 0x50);
+  delay(500);
+  const uint16_t audata = musicPlayer.sciRead(VS1053_REG_AUDATA);
+  xSemaphoreGive(vs1053Mutex);
+  applyAudioSettings();
+
+  Serial.printf("midi_audata=0x%04X\r\n", audata);
+  return audata == 0xAC45;
+}
+
+void sendRealtimeMIDI(uint8_t command, uint8_t data1, uint8_t data2) {
+  uint8_t message[6] = {0x00, command, 0x00, data1, 0x00, data2};
+  uint8_t length = 4;
+  const uint8_t type = command & 0xF0;
+  if (type <= 0xB0 || type >= 0xE0) length = 6;
+
+  xSemaphoreTake(vs1053Mutex, portMAX_DELAY);
+  while (!musicPlayer.readyForData()) vTaskDelay(1);
+  musicPlayer.playData(message, length);
+  xSemaphoreGive(vs1053Mutex);
+}
+
+void setMIDIChannelVolumes(uint8_t volume) {
+  for (uint8_t channel = 0; channel < 16; ++channel) {
+    sendRealtimeMIDI(0xB0 | channel, 0x07, volume);
+  }
+}
+
+void silenceMIDIChannels() {
+  for (uint8_t channel = 0; channel < 16; ++channel) {
+    sendRealtimeMIDI(0xB0 | channel, 0x78, 0);
+    sendRealtimeMIDI(0xB0 | channel, 0x7B, 0);
+    sendRealtimeMIDI(0xB0 | channel, 0x07, 0);
+  }
+}
+
+void playMIDITest() {
+  Serial.println("MIDI test starting...");
+  if (!beginRealtimeMIDI()) {
+    Serial.println("MIDI plugin did not start");
+    return;
+  }
+
+  const uint8_t channel = 0;
+  sendRealtimeMIDI(0xB0 | channel, 0x07, 127);
+  sendRealtimeMIDI(0xC0 | channel, 0);
+
+  const uint8_t notes[] = {60, 62, 64, 65, 67, 69, 71};
+  const char *names[] = {"C", "D", "E", "F", "G", "A", "H"};
+  for (uint8_t i = 0; i < sizeof(notes); ++i) {
+    const uint8_t note = notes[i];
+    Serial.printf("note=%s midi=%u\r\n", names[i], note);
+    sendRealtimeMIDI(0x90 | channel, note, 110);
+    delay(300);
+    sendRealtimeMIDI(0x80 | channel, note, 0);
+    delay(40);
+  }
+  Serial.println("MIDI test done");
+}
+
+
