@@ -259,6 +259,22 @@ void processCommand(char *line) {
   if (command == "pause") { pausePlayback(); return; }
   if (command == "resume") { resumePlayback(); return; }
   if (command == "stop") { stopPlayback(); return; }
+  if (command == "next") {
+    if (sdFilePlayback) {
+      if (!startNextSDTrack()) Serial.println("No next SD track.");
+    } else {
+      startAdjacentRadioStation(1);
+    }
+    return;
+  }
+  if (command == "prev") {
+    if (sdFilePlayback) {
+      if (!startPreviousSDTrack()) Serial.println("No previous SD track.");
+    } else {
+      startAdjacentRadioStation(-1);
+    }
+    return;
+  }
   if (command == "miditest") { playMIDITest(); return; }
   if (command == "restart") {
     Serial.println("Restarting...");
@@ -362,6 +378,69 @@ void readSerialCommands() {
     } else {
       serialLineLength = 0;
       Serial.println("Command too long");
+    }
+  }
+}
+
+void startTCPCommandServer() {
+  if (tcpCommandServerStarted || WiFi.status() != WL_CONNECTED) return;
+  tcpCommandServer.begin(TCP_COMMAND_PORT, 2);
+  tcpCommandServer.setNoDelay(true);
+  tcpCommandServerStarted = true;
+  Serial.printf("tcp_command_port=%u\r\n", TCP_COMMAND_PORT);
+}
+
+void serviceTCPCommands() {
+  if (WiFi.status() != WL_CONNECTED) {
+    if (tcpCommandClient) {
+      Serial.detachTcpClient(&tcpCommandClient);
+      tcpCommandClient.stop();
+    }
+    tcpCommandServerStarted = false;
+    tcpLineLength = 0;
+    return;
+  }
+
+  startTCPCommandServer();
+
+  if (tcpCommandServer.hasClient()) {
+    if (tcpCommandClient) {
+      Serial.detachTcpClient(&tcpCommandClient);
+      tcpCommandClient.stop();
+    }
+
+    WiFiClient candidate = tcpCommandServer.available();
+    if (candidate) {
+      tcpCommandClient = candidate;
+      tcpCommandClient.setNoDelay(true);
+      Serial.attachTcpClient(&tcpCommandClient);
+      tcpLineLength = 0;
+      Serial.println("tcp_client=connected");
+      printHelp();
+    }
+  }
+
+  if (!tcpCommandClient || !tcpCommandClient.connected()) {
+    if (tcpCommandClient) {
+      Serial.detachTcpClient(&tcpCommandClient);
+      tcpCommandClient.stop();
+    }
+    return;
+  }
+
+  while (tcpCommandClient.available() > 0) {
+    const char character = static_cast<char>(tcpCommandClient.read());
+    if (character == '\r') continue;
+    if (character == '\n') {
+      tcpLine[tcpLineLength] = '\0';
+      processCommand(tcpLine);
+      Serial.flush();
+      tcpLineLength = 0;
+    } else if (tcpLineLength < sizeof(tcpLine) - 1) {
+      tcpLine[tcpLineLength++] = character;
+    } else {
+      tcpLineLength = 0;
+      Serial.println("TCP command too long");
     }
   }
 }

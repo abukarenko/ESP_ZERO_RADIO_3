@@ -60,6 +60,7 @@ constexpr size_t SERIAL_LINE_LEN = 384;
 constexpr uint32_t SERIAL_TASK_STACK_SIZE = 12288;
 constexpr size_t META_TITLE_LEN = 128;
 constexpr size_t META_BUFFER_LEN = 512;
+constexpr uint16_t TCP_COMMAND_PORT = 2323;
 constexpr const char *STATIONS_FILE = "/stations.dat";
 constexpr const char *STATIONS_TEMP_FILE = "/stations.tmp";
 constexpr uint32_t STATIONS_FILE_MAGIC = 0x52534432;
@@ -78,6 +79,82 @@ struct MIDITrackState {
   uint8_t runningStatus = 0;
   bool active = false;
 };
+
+class RadioConsole {
+public:
+  void begin(unsigned long baud) {
+    ::Serial.begin(baud);
+  }
+
+  int available() {
+    return ::Serial.available();
+  }
+
+  int read() {
+    return ::Serial.read();
+  }
+
+  void flush() {
+    ::Serial.flush();
+    if (_tcpClient && _tcpClient->connected()) _tcpClient->flush();
+  }
+
+  void attachTcpClient(WiFiClient *client) {
+    _tcpClient = client;
+  }
+
+  void detachTcpClient(WiFiClient *client) {
+    if (_tcpClient == client) _tcpClient = nullptr;
+  }
+
+  size_t write(uint8_t value) {
+    const size_t written = ::Serial.write(value);
+    if (_tcpClient && _tcpClient->connected()) _tcpClient->write(value);
+    return written;
+  }
+
+  size_t write(const uint8_t *buffer, size_t size) {
+    const size_t written = ::Serial.write(buffer, size);
+    if (_tcpClient && _tcpClient->connected()) _tcpClient->write(buffer, size);
+    return written;
+  }
+
+  template <typename T>
+  size_t print(const T &value) {
+    const size_t written = ::Serial.print(value);
+    if (_tcpClient && _tcpClient->connected()) _tcpClient->print(value);
+    return written;
+  }
+
+  template <typename T>
+  size_t println(const T &value) {
+    const size_t written = ::Serial.println(value);
+    if (_tcpClient && _tcpClient->connected()) _tcpClient->println(value);
+    return written;
+  }
+
+  size_t println() {
+    const size_t written = ::Serial.println();
+    if (_tcpClient && _tcpClient->connected()) _tcpClient->println();
+    return written;
+  }
+
+  template <typename... Args>
+  size_t printf(const char *format, Args... args) {
+    char buffer[256];
+    const int length = snprintf(buffer, sizeof(buffer), format, args...);
+    if (length <= 0) return 0;
+    const size_t size = static_cast<size_t>(min(length, static_cast<int>(sizeof(buffer) - 1)));
+    write(reinterpret_cast<const uint8_t *>(buffer), size);
+    return size;
+  }
+
+private:
+  WiFiClient *_tcpClient = nullptr;
+};
+
+extern RadioConsole Console;
+#define Serial Console
 
 extern Preferences wifiPrefs;
 extern Preferences radioPrefs;
@@ -101,6 +178,8 @@ extern bool radioMuted;
 extern WiFiClient radioHttpClient;
 extern WiFiClientSecure radioHttpsClient;
 extern Client *radioClient;
+extern WiFiServer tcpCommandServer;
+extern WiFiClient tcpCommandClient;
 extern StreamBufferHandle_t audioBuffer;
 extern TaskHandle_t audioTaskHandle;
 extern TaskHandle_t serialTaskHandle;
@@ -145,11 +224,17 @@ extern bool sdMounted;
 extern uint8_t savedStation;
 extern char serialLine[SERIAL_LINE_LEN];
 extern size_t serialLineLength;
+extern char tcpLine[SERIAL_LINE_LEN];
+extern size_t tcpLineLength;
+extern bool tcpCommandServerStarted;
 
 void displayStatus(const char *line1, const char *line2 = "", const char *line3 = "");
+void serviceDisplayBanner();
 void applyAudioSettings(const char *changedControl = nullptr);
 void sendRealtimeMIDI(uint8_t command, uint8_t data1, uint8_t data2 = 0);
 bool startSDAudioPlayback(char *path, bool announceStop = true);
+void startTCPCommandServer();
+void serviceTCPCommands();
 
 inline void printHelp() {
   Serial.println("Commands:");
@@ -167,6 +252,7 @@ inline void printHelp() {
   Serial.println("  pause                        SD: pause; radio: mute at volume 2");
   Serial.println("  resume                       SD: continue; radio: restore volume");
   Serial.println("  stop                         stop SD playback or radio stream");
+  Serial.println("  next | prev                  play next or previous station/SD track");
   Serial.println("  per | per 0 | per 1          show | disable | enable progress output");
   Serial.println("  stations                     list saved station slots");
   Serial.println("  wifi                         list saved WiFi accounts");

@@ -5,6 +5,7 @@
 
 Preferences wifiPrefs;
 Preferences radioPrefs;
+RadioConsole Console;
 String wifiSsids[WIFI_SLOT_COUNT];
 String wifiPasses[WIFI_SLOT_COUNT];
 String lastConnectedWifiSsid;
@@ -28,6 +29,8 @@ bool radioMuted = false;
 WiFiClient radioHttpClient;
 WiFiClientSecure radioHttpsClient;
 Client *radioClient = &radioHttpClient;
+WiFiServer tcpCommandServer(TCP_COMMAND_PORT);
+WiFiClient tcpCommandClient;
 StreamBufferHandle_t audioBuffer = nullptr;
 TaskHandle_t audioTaskHandle = nullptr;
 TaskHandle_t serialTaskHandle = nullptr;
@@ -73,6 +76,9 @@ uint8_t savedStation = 0xFF;
 
 char serialLine[SERIAL_LINE_LEN];
 size_t serialLineLength = 0;
+char tcpLine[SERIAL_LINE_LEN];
+size_t tcpLineLength = 0;
+bool tcpCommandServerStarted = false;
 void setup() {
   Serial.begin(115200);
   delay(100);
@@ -136,6 +142,9 @@ void setup() {
 }
 
 void loop() {
+  serviceTCPCommands();
+  serviceDisplayBanner();
+
   if (sdFilePlayback) {
     readSDFileToBuffer();
     printSDPlaybackProgress();

@@ -28,6 +28,7 @@ bool parseStreamUrl(const char *url, char *host, size_t hostSize, uint16_t &port
                     char *path, size_t pathSize, bool &useHttps);
 bool connectStream();
 bool startRadioPlayback();
+bool startAdjacentRadioStation(int8_t direction);
 void stopPlayback();
 void readStreamToBuffer();
 void resetMIDISequencer();
@@ -43,6 +44,7 @@ bool isSDAudioFileName(const char *name);
 bool startSDAudioPlayback(char *path, bool announceStop);
 void startSDAudioPlaybackByIndex(uint16_t trackIndex);
 bool startNextSDTrack();
+bool startPreviousSDTrack();
 uint32_t currentPlaybackPercent();
 void printPlaybackPercent();
 void printSDPlaybackProgress();

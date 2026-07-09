@@ -227,23 +227,72 @@ String displaySafeText(const char *text) {
   return result;
 }
 
+constexpr uint32_t OLED_BANNER_INTERVAL_MS = 2500;
+char oledStatusLine1[32] = {};
+char oledStatusLine2[META_TITLE_LEN] = {};
+char oledStatusLine3[META_TITLE_LEN] = {};
+uint8_t oledBannerPage = 0;
+uint32_t nextOledBannerAt = 0;
+
 void displayPrintSafe(const char *text) {
   display.println(displaySafeText(text));
 }
 
-void displayStatus(const char *line1, const char *line2, const char *line3) {
+void buildDisplayBanner(char *buffer, size_t size) {
+  switch (oledBannerPage % 3) {
+    case 0:
+      snprintf(buffer, size, "ESP ZERO RADIO 3");
+      break;
+    case 1:
+      if (WiFi.status() == WL_CONNECTED) {
+        snprintf(buffer, size, "%s", WiFi.localIP().toString().c_str());
+      } else {
+        snprintf(buffer, size, "IP: --");
+      }
+      break;
+    default:
+      if (sdFilePlayback) {
+        if (currentSDTrackIndex > 0) snprintf(buffer, size, "TRACK [%u]", currentSDTrackIndex);
+        else snprintf(buffer, size, "TRACK");
+      } else if (isDirectStation) {
+        snprintf(buffer, size, "URL played");
+      } else {
+        snprintf(buffer, size, "SLOT [%u]", currentStation + 1);
+      }
+      break;
+  }
+}
+
+void renderDisplayStatus() {
+  char banner[24];
+  buildDisplayBanner(banner, sizeof(banner));
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
   display.setTextSize(1);
   display.setCursor(0, OLED_LINE_Y[0]);
-  display.println("ESP ZERO RADIO 3");
+  displayPrintSafe(banner);
   display.setCursor(0, OLED_LINE_Y[1]);
-  displayPrintSafe(line1);
+  displayPrintSafe(oledStatusLine1);
   display.setCursor(0, OLED_LINE_Y[2]);
-  displayPrintSafe(line2);
+  displayPrintSafe(oledStatusLine2);
   display.setCursor(0, OLED_LINE_Y[3]);
-  displayPrintSafe(line3);
+  displayPrintSafe(oledStatusLine3);
   display.display();
+}
+
+void displayStatus(const char *line1, const char *line2, const char *line3) {
+  snprintf(oledStatusLine1, sizeof(oledStatusLine1), "%s", line1 ? line1 : "");
+  snprintf(oledStatusLine2, sizeof(oledStatusLine2), "%s", line2 ? line2 : "");
+  snprintf(oledStatusLine3, sizeof(oledStatusLine3), "%s", line3 ? line3 : "");
+  renderDisplayStatus();
+  nextOledBannerAt = millis() + OLED_BANNER_INTERVAL_MS;
+}
+
+void serviceDisplayBanner() {
+  if (millis() < nextOledBannerAt) return;
+  oledBannerPage = (oledBannerPage + 1) % 3;
+  renderDisplayStatus();
+  nextOledBannerAt = millis() + OLED_BANNER_INTERVAL_MS;
 }
 
 void displayCurrentStation(const char *state) {
@@ -565,6 +614,31 @@ bool startRadioPlayback() {
   return started;
 }
 
+bool startAdjacentRadioStation(int8_t direction) {
+  if (direction == 0) return false;
+  if (isDirectStation) {
+    Serial.println("Direct URL has no station slot. Use slot <n> first.");
+    return false;
+  }
+
+  const int step = direction > 0 ? 1 : -1;
+  for (size_t offset = 1; offset <= STATION_COUNT; ++offset) {
+    int candidate = static_cast<int>(currentStation) + step * static_cast<int>(offset);
+    while (candidate < 0) candidate += STATION_COUNT;
+    candidate %= STATION_COUNT;
+    if (!stations[candidate].url[0]) continue;
+
+    currentStation = static_cast<uint8_t>(candidate);
+    saveCurrentStation();
+    Serial.printf("station=%u\r\n", currentStation + 1);
+    Serial.printf("station_changed=%s\r\n", stations[currentStation].name);
+    return startRadioPlayback();
+  }
+
+  Serial.println("No configured station slots found.");
+  return false;
+}
+
 void stopPlayback() {
   if (radioMuted) {
     volumeLevel = volumeBeforeRadioMute;
@@ -612,12 +686,14 @@ void readStreamToBuffer() {
   }
 
   while (isPlaying && radioClient->available() > 0) {
+    serviceTCPCommands();
     const int count = radioClient->read(networkBuffer, sizeof(networkBuffer));
     if (count <= 0) break;
     bytesReceived += count;
 
     size_t offset = 0;
     while (isPlaying && offset < static_cast<size_t>(count)) {
+      serviceTCPCommands();
       if (icyMetaInterval == 0) {
         sendAudioToBuffer(networkBuffer + offset, count - offset);
         break;
@@ -1477,6 +1553,24 @@ bool startNextSDTrack() {
   if (!startSDAudioPlayback(path, false)) return false;
   currentSDTrackIndex = nextTrack;
   return true;
+}
+
+bool startPreviousSDTrack() {
+  if (!mountSDCard()) return false;
+
+  uint16_t previousTrack = currentSDTrackIndex == 0 ? 1 : currentSDTrackIndex;
+  char path[128];
+  for (uint16_t attempt = 0; attempt < 999; ++attempt) {
+    previousTrack = previousTrack <= 1 ? 999 : previousTrack - 1;
+    if (!findSDTrackPathByIndex(previousTrack, path, sizeof(path))) continue;
+
+    Serial.printf("Previous SD track: [%02u]\r\n", previousTrack);
+    if (!startSDAudioPlayback(path, false)) return false;
+    currentSDTrackIndex = previousTrack;
+    return true;
+  }
+
+  return false;
 }
 
 bool finishSDAudioPlayback() {
