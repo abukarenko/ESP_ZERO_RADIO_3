@@ -1,28 +1,37 @@
-﻿# ESP_ZERO_RADIO_3
+# ESP_ZERO_RADIO_3
 
 Доработанная версия интернет-радио на ESP32-S3 Zero + VS1053 + OLED SSD1306.
 
-управляется через компорт и TCP Ipaddress : 2323 
+Управление доступно через Serial Monitor и TCP-консоль по IP-адресу ESP32 на порту `2323`.
 
-можно использовать командер https://github.com/abukarenko/RZERO_Control/releases/tag/v1.0.0
+Для управления с компьютера можно использовать командер:
 
-подключитесь по com порту и введите help выведет подсказку что можно делать
+```text
+https://github.com/abukarenko/RZERO_Control/releases/tag/v1.0.0
+```
 
-некоторые возможности железяки:
+После подключения по COM-порту или TCP введите `help`, чтобы увидеть список доступных команд.
+
+Основные возможности:
 - радиостанции по `http://` и `https://`;
 - чтение ICY metadata (`StreamTitle`);
-- команда `meta`;
-- автоматический вывод новой песни в Serial и на OLED;
+- команды `meta`, `info`, `sd`, `per`;
+- автоматический вывод новой песни в Serial, TCP-консоль и на OLED;
+- вращающийся OLED-баннер со станцией, треком, URL и SD-треком;
 - хранение 64 станций во flash;
 - хранение 3 Wi-Fi аккаунтов во flash;
-- автозапуск станции №1 после загрузки.
-- играет MP3 файлы с sd карты может играть и midi файлы, но косо, соответственно возможностям VS1053 
+- ручное отключение и включение Wi-Fi;
+- microSD-диагностика и воспроизведение MP3/MIDI;
+- управление по Serial и TCP-порту `2323`;
+- автозапуск станции №1 после загрузки;
+- воспроизведение MP3 с SD-карты и MIDI через возможности VS1053.
 
 ## Железо
 
 - ESP32-S3 Zero / ESP32-S3 dev board
 - VS1053 MP3 decoder
 - OLED SSD1306 128x64 I2C
+- microSD на плате VS1053
 - Serial Monitor: `115200`
 
 Распиновка:
@@ -59,6 +68,20 @@ restart
 
 При старте сначала пробуется последний успешный слот. Если он не подключился, прошивка пробует следующие.
 
+Ручные команды:
+
+```text
+wifi
+wifi stop
+wifi start
+ssid1
+ssid1 HomeWiFi
+pass1
+pass1 myPassword
+```
+
+`wifi stop` выключает Wi-Fi и радио, но оставляет доступным SD-воспроизведение. Автоподключение не возобновляется до `wifi start` или перезагрузки.
+
 Для локального стартового Wi-Fi можно скопировать:
 
 ```text
@@ -67,7 +90,7 @@ include/local_config.example.h -> include/local_config.h
 
 `include/local_config.h` добавлен в `.gitignore` и не должен попадать в Git.
 
-## HTTP и HTTPS
+## HTTP, HTTPS и metadata
 
 Поддерживаются URL:
 
@@ -76,19 +99,15 @@ http://host[:port]/path
 https://host[:port]/path
 ```
 
-Для HTTPS используется `WiFiClientSecure` и `setInsecure()`. Это значит, что TLS-соединение используется, но сертификат сервера не проверяется. Для интернет-радио это практичный компромисс: многие радиопотоки работают проще, а строгая проверка сертификатов на маленькой плате часто мешает.
+Для HTTPS используется `WiFiClientSecure` и `setInsecure()`. TLS-соединение используется, но сертификат сервера не проверяется. Для интернет-радио это практичный компромисс: многие радиопотоки работают проще, а строгая проверка сертификатов на маленькой плате часто мешает.
 
 Текущие буферы:
 
 ```cpp
-AUDIO_BUFFER_SIZE = 49152
+AUDIO_BUFFER_SIZE = 64 * 1024
 networkBuffer = 2048
 HTTPS RX/TX buffers = 4096 / 1024
 ```
-
-Эти значения подобраны после тестов HTTPS-потоков: 16 KB и 32 KB аудиобуфера уменьшали заикания, но редкие артефакты ещё проскакивали. 48 KB аудиобуфера плюс увеличенный сетевой/TLS-буфер дали заметно более стабильное воспроизведение.
-
-## Metadata
 
 Прошивка отправляет серверу:
 
@@ -106,12 +125,6 @@ StreamTitle='Artist - Song';
 
 ```text
 meta=Artist - Song
-```
-
-Эта же строка показывается на OLED. При запуске новой станции выводится:
-
-```text
-station_changed=Station Name
 ```
 
 Команда:
@@ -134,25 +147,60 @@ meta=Artist - Song
 
 Не все станции отдают metadata. Если звук есть, а `meta=<none>`, это может быть нормальным поведением потока.
 
-## Команды Serial
+## OLED
 
-```text
-help
-info
-meta
-sd
-wifi
-stations
-set
+Строки OLED централизованы через `OLED_LINE_Y[]`:
+
+```cpp
+{0, 18, 27, 36}
 ```
 
-microSD:
+Во время воспроизведения работает баннер, который каждые 2.5 секунды переключает полезную строку: станция, трек, URL или SD-файл.
+
+## microSD, MP3 и MIDI
+
+Команда:
 
 ```text
 sd
 ```
 
-Команда показывает, смонтировалась ли карта, её тип, размер и до 32 файлов из корня карты.
+показывает, смонтировалась ли карта, её тип, размер, `sd_cs=GPIO13` и до 32 MP3/MIDI файлов из корня карты.
+
+Воспроизведение по имени или пути:
+
+```text
+mp3 music/test.mp3
+midi music/test.mid
+```
+
+Воспроизведение по номеру из списка `sd`:
+
+```text
+play 1
+playf 1
+```
+
+`play` и `playf` сейчас делают одно и то же: запускают SD-аудиофайл по номеру.
+
+Навигация:
+
+```text
+next
+prev
+pause
+resume
+stop
+per
+per 0
+per 1
+```
+
+Для SD `pause` останавливает чтение файла и `resume` продолжает с той же позиции. Для радио `pause` снижает громкость до 2, а `resume` возвращает прежнее значение. Команда `per` печатает процент SD-воспроизведения, `per 1` включает автоматический вывод прогресса, `per 0` выключает.
+
+MIDI воспроизводится через realtime MIDI-плагин VS1053. Команда `miditest` запускает короткий тест нот.
+
+## Радиостанции
 
 Станции, 64 слота:
 
@@ -160,26 +208,77 @@ sd
 set 1 American Roots : http://stream.americanrootsradio.com:3035/stream
 set 2 NRJ HTTPS : https://streaming.nrjaudio.fm/ouvfydoarp52
 set 3 http://stream.americanrootsradio.com:3035/stream : American Roots
-```
-
-Проигрывание:
-
-```text
-play 1
-mp3 music/test.mp3
+stations
 slot 1
 slot 2
+```
+
+Прямой поток без сохранения:
+
+```text
 url http://149.3.104.166:8000/stream.ogg
 url https://streaming.nrjaudio.fm/ouvfydoarp52
+```
+
+`next` и `prev` для радио переключают соседние сохранённые станции. Для SD они переключают соседние треки из списка.
+
+## Управление по Serial и TCP
+
+Serial работает на `115200`.
+
+После подключения к Wi-Fi прошивка поднимает TCP-консоль:
+
+```text
+tcp_command_port=2323
+```
+
+К TCP-порту можно подключиться по IP ESP32 и порту `2323`. Команды такие же, как в Serial, а ответы дублируются в Serial и активного TCP-клиента.
+
+## Команды
+
+```text
+help
+info
+meta
+sd
+mp3 <file.mp3|.mid>
+midi <file.mid>
+miditest
+play <track number>
+playf <track number>
+set <1..64> <name> : <url>
+slot [1..64]
+url <http(s)://url>
 pause
 resume
 stop
+next
+prev
+per
+per 0
+per 1
+stations
+wifi
+wifi start
+wifi stop
+ssid1 <name>
+pass1 <password>
+volume <0..100>
+volume +
+volume -
+vol <0..100>
+bass <0..100>
+bass +
+bass -
+treble <0..100>
+treble +
+treble -
+debug 0
+debug 1
 restart
 ```
 
-`play <номер>` запускает MP3 из списка microSD. `slot <номер>` запускает сохранённую радиостанцию, а `url <адрес>` — поток без сохранения. При SD `pause` останавливает файл и `resume` продолжает его с того же места. При радио `pause` снижает громкость до 2, а `resume` возвращает прежнее значение.
-
-Звук:
+## Звук
 
 ```text
 volume
@@ -213,52 +312,47 @@ debug 0
 
 В стандартном регистре `SCI_BASS` VS1053 нет отрицательного усиления баса: доступны только `0…+15 dB`. Поэтому `bass 0` — ровная АЧХ, а `bass 100` даёт +15 dB ниже 60 Hz.
 
-Wi-Fi:
-
-```text
-wifi
-ssid1
-ssid1 HomeWiFi
-pass1
-pass1 myPassword
-```
-
 ## Пример `info`
 
 ```text
 state=PLAYING
-station=1
-name=American Roots
-url=http://stream.americanrootsradio.com:3035/stream
+station=sd:music/test.mp3
+name=test.mp3
+artist=Unknown artist
+url=<microSD>
 vol=30
 bass=0
 trebl=50
+per_auto=1
+wifi=connected
 wifi_slot=1
 wifi_ssid=HomeWiFi
-buffer=36000/49152
+buffer=36000/65536
+heap_free=123456
+heap_min_free=100000
+heap_max_alloc=90000
 received=123456
 played=120000
+bitrate=128 kbps
 https=no
 icy_metaint=16000
 meta=Artist - Song
+sd=mounted
 ```
 
 ## С чем боролись
 
 ### HTTPS отличается от обычного HTTP
 
-`WiFiClientSecure` работает тяжелее обычного `WiFiClient`: TLS-расшифровка даёт дополнительную нагрузку, а данные приходят менее ровными кусками. Из-за этого при переходе на HTTPS появились заикания и редкие артефакты.
+`WiFiClientSecure` работает тяжелее обычного `WiFiClient`: TLS-расшифровка даёт дополнительную нагрузку, а данные приходят менее ровными кусками.
 
 Что сделано:
 
 - добавлен отдельный `WiFiClientSecure` для HTTPS;
 - включён `setInsecure()` для совместимости с радиопотоками;
 - увеличен сетевой буфер чтения с 512 до 2048 байт;
-- добавлены TLS-буферы `4096/1024`.
-
-### Аудиобуфер оказался маловат
-
-На версии с 16 KB буфера поток мог не успевать подкармливать VS1053. После увеличения до 32 KB заикания стали меньше, но редкие артефакты оставались. Сейчас используется 48 KB.
+- добавлены TLS-буферы `4096/1024`;
+- аудиобуфер поднят до 64 KB.
 
 ### Metadata нельзя отправлять в VS1053
 
@@ -273,9 +367,9 @@ ICY metadata приходят внутри того же TCP/TLS-потока, �
 
 ### Формат потока тоже влияет
 
-Проект тестируется с разными потоками: MP3, AAC, OGG. VS1053 обычно наиболее предсказуемо работает с MP3, но конкретная стабильность зависит от битрейта, сервера, HTTPS и наличия metadata.
+Проект тестируется с разными потоками: MP3, AAC, OGG, а также SD MP3/MIDI. VS1053 обычно наиболее предсказуемо работает с MP3, но конкретная стабильность зависит от битрейта, сервера, HTTPS и наличия metadata.
 
-Пример HTTPS-потока, который играл почти без искажений на текущих буферах:
+Пример HTTPS-потока:
 
 ```text
 https://streaming.nrjaudio.fm/ouvfydoarp52
