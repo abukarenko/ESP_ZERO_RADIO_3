@@ -109,13 +109,13 @@ public:
 
   size_t write(uint8_t value) {
     const size_t written = ::Serial.write(value);
-    if (_tcpClient && _tcpClient->connected()) _tcpClient->write(value);
+    if (_tcpClient && _tcpClient->connected()) writeTcp(&value, 1);
     return written;
   }
 
   size_t write(const uint8_t *buffer, size_t size) {
     const size_t written = ::Serial.write(buffer, size);
-    if (_tcpClient && _tcpClient->connected()) _tcpClient->write(buffer, size);
+    if (_tcpClient && _tcpClient->connected()) writeTcp(buffer, size);
     return written;
   }
 
@@ -150,6 +150,22 @@ public:
   }
 
 private:
+  size_t writeTcp(const uint8_t *buffer, size_t size) {
+    if (!_tcpClient || !_tcpClient->connected() || size == 0) return 0;
+
+    size_t sent = 0;
+    const uint32_t deadline = millis() + 1000;
+    while (sent < size && _tcpClient->connected() && millis() < deadline) {
+      const size_t written = _tcpClient->write(buffer + sent, size - sent);
+      if (written > 0) {
+        sent += written;
+        continue;
+      }
+      delay(1);
+    }
+    return sent;
+  }
+
   WiFiClient *_tcpClient = nullptr;
 };
 
