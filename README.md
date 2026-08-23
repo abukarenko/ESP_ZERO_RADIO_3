@@ -246,6 +246,7 @@ midi <file.mid>
 miditest
 play <track number>
 playf <track number>
+cover <track number>
 set <1..64> <name> : <url>
 slot [1..64]
 url <http(s)://url>

@@ -262,6 +262,7 @@ inline void printHelp() {
   Serial.println("  midi <file.mid>              play an SD MIDI file by name or path");
   Serial.println("  miditest                     play a short real-time MIDI test");
   Serial.println("  play <track number>          play an SD audio file by its number");
+  Serial.println("  cover <track number>         send embedded ID3 cover to the TCP/serial client");
   Serial.println("  set <1..64> <name> : <url>   save a radio station (URL:name also works)");
   Serial.println("  slot [1..64]                 play a saved radio station");
   Serial.println("  url <http(s)://url>          play a direct stream without saving it");

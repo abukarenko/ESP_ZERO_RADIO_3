@@ -1,6 +1,7 @@
 ﻿#include "WiFiRadio.h"
 #include "Command.h"
 #include "VS1053.h"
+#include <mbedtls/base64.h>
 
 
 Station &activeStation() {
@@ -1448,6 +1449,135 @@ bool findSDTrackPathByIndex(uint16_t requestedIndex, char *path, size_t pathSize
 
   root.close();
   return false;
+}
+
+namespace {
+
+constexpr uint32_t MAX_ID3_COVER_BYTES = 1024UL * 1024UL;
+constexpr size_t COVER_RAW_CHUNK_BYTES = 144;
+
+bool skipID3TerminatedText(File &file, uint32_t &position, uint32_t end, uint8_t encoding) {
+  const bool twoByte = encoding == 1 || encoding == 2;
+  uint8_t previous = 0xFF;
+  while (position < end) {
+    const int value = file.read();
+    if (value < 0) return false;
+    ++position;
+    if (!twoByte && value == 0) return true;
+    if (twoByte && previous == 0 && value == 0) return true;
+    previous = static_cast<uint8_t>(value);
+  }
+  return false;
+}
+
+bool findID3Cover(File &file, uint32_t &dataOffset, uint32_t &dataSize,
+                  char *mime, size_t mimeSize) {
+  uint8_t header[10];
+  if (!file.seek(0) || file.read(header, sizeof(header)) != sizeof(header)) return false;
+  if (memcmp(header, "ID3", 3) != 0 || header[3] < 3 || header[3] > 4) return false;
+
+  const uint8_t version = header[3];
+  const uint32_t tagEnd = min(static_cast<uint32_t>(file.size()),
+                              static_cast<uint32_t>(10 + readSynchsafeUInt32(header + 6)));
+  uint32_t position = 10;
+  while (position + 10 <= tagEnd) {
+    uint8_t frameHeader[10];
+    if (!file.seek(position) || file.read(frameHeader, sizeof(frameHeader)) != sizeof(frameHeader)) return false;
+    if (frameHeader[0] == 0) return false;
+    const uint32_t frameSize = version == 4
+                                   ? readSynchsafeUInt32(frameHeader + 4)
+                                   : readBigEndianUInt32(frameHeader + 4);
+    const uint32_t frameData = position + 10;
+    const uint32_t frameEnd = frameData + frameSize;
+    if (frameSize == 0 || frameEnd > tagEnd || frameEnd > file.size()) return false;
+    if (memcmp(frameHeader, "APIC", 4) != 0) {
+      position = frameEnd;
+      continue;
+    }
+
+    if (!file.seek(frameData)) return false;
+    const int encodingValue = file.read();
+    if (encodingValue < 0) return false;
+    uint32_t cursor = frameData + 1;
+    size_t mimeLength = 0;
+    while (cursor < frameEnd) {
+      const int value = file.read();
+      if (value < 0) return false;
+      ++cursor;
+      if (value == 0) break;
+      if (mimeLength + 1 < mimeSize) mime[mimeLength++] = static_cast<char>(value);
+    }
+    mime[mimeLength] = '\0';
+    if (cursor >= frameEnd || file.read() < 0) return false;  // picture type
+    ++cursor;
+    if (!skipID3TerminatedText(file, cursor, frameEnd, static_cast<uint8_t>(encodingValue))) return false;
+    if (cursor >= frameEnd) return false;
+    dataOffset = cursor;
+    dataSize = frameEnd - cursor;
+    return dataSize > 0 && dataSize <= MAX_ID3_COVER_BYTES;
+  }
+  return false;
+}
+
+}  // namespace
+
+void printSDCover(uint16_t trackIndex) {
+  if (!mountSDCard()) {
+    Serial.printf("COVER|ERR|%u|SD_NOT_MOUNTED\r\n", trackIndex);
+    return;
+  }
+
+  char path[128];
+  if (!findSDTrackPathByIndex(trackIndex, path, sizeof(path))) {
+    Serial.printf("COVER|ERR|%u|TRACK_NOT_FOUND\r\n", trackIndex);
+    return;
+  }
+
+  File file = SD.open(path, FILE_READ);
+  if (!file || file.isDirectory()) {
+    if (file) file.close();
+    Serial.printf("COVER|ERR|%u|OPEN_FAILED\r\n", trackIndex);
+    return;
+  }
+
+  uint32_t dataOffset = 0;
+  uint32_t dataSize = 0;
+  char mime[32] = {};
+  if (!findID3Cover(file, dataOffset, dataSize, mime, sizeof(mime))) {
+    file.close();
+    Serial.printf("COVER|NONE|%u\r\n", trackIndex);
+    return;
+  }
+
+  streamControlBusy = true;
+  Serial.printf("COVER|BEGIN|%u|%s|%lu\r\n", trackIndex, mime[0] ? mime : "image/unknown",
+                static_cast<unsigned long>(dataSize));
+  uint8_t input[COVER_RAW_CHUNK_BYTES];
+  uint8_t encoded[4 * ((COVER_RAW_CHUNK_BYTES + 2) / 3) + 1];
+  uint32_t transferred = 0;
+  bool failed = !file.seek(dataOffset);
+  while (!failed && transferred < dataSize) {
+    const size_t wanted = min(static_cast<uint32_t>(sizeof(input)), dataSize - transferred);
+    const size_t count = file.read(input, wanted);
+    if (count != wanted) {
+      failed = true;
+      break;
+    }
+    size_t encodedLength = 0;
+    if (mbedtls_base64_encode(encoded, sizeof(encoded) - 1, &encodedLength, input, count) != 0) {
+      failed = true;
+      break;
+    }
+    encoded[encodedLength] = '\0';
+    Serial.printf("COVER|DATA|%lu|%s\r\n", static_cast<unsigned long>(transferred), encoded);
+    transferred += count;
+    serviceTCPCommands();
+    delay(1);
+  }
+  file.close();
+  streamControlBusy = false;
+  if (failed) Serial.printf("COVER|ERR|%u|READ_FAILED\r\n", trackIndex);
+  else Serial.printf("COVER|END|%u|%lu\r\n", trackIndex, static_cast<unsigned long>(transferred));
 }
 
 uint16_t findSDTrackIndexByPath(const char *requestedPath) {

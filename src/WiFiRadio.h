@@ -38,6 +38,7 @@ bool finishSDAudioPlayback();
 bool mountSDCard();
 void printSDInfo();
 void printSDRootFiles();
+void printSDCover(uint16_t trackIndex);
 bool isMP3FileName(const char *name);
 bool isMIDIFileName(const char *name);
 bool isSDAudioFileName(const char *name);

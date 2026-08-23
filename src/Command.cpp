@@ -318,6 +318,19 @@ void processCommand(char *line) {
     return;
   }
 
+  if (command.startsWith("cover ")) {
+    char *value = line + 6;
+    trimInPlace(value);
+    char *end = nullptr;
+    const long track = strtol(value, &end, 10);
+    if (value[0] == '\0' || *end != '\0' || track < 1 || track > 999) {
+      Serial.println("Usage: cover <track number>");
+      return;
+    }
+    printSDCover(static_cast<uint16_t>(track));
+    return;
+  }
+
   if (command == "slot" || command.startsWith("slot ")) {
     if (command.length() > 4) {
       const long slot = command.substring(5).toInt();
