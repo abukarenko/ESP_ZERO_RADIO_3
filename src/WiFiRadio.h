@@ -43,7 +43,7 @@ bool isMP3FileName(const char *name);
 bool isMIDIFileName(const char *name);
 bool isSDAudioFileName(const char *name);
 bool startSDAudioPlayback(char *path, bool announceStop);
-void startSDAudioPlaybackByIndex(uint16_t trackIndex);
+void startSDAudioPlaybackByIndex(uint16_t trackIndex, bool fallbackToFirst = false);
 bool startNextSDTrack();
 bool startPreviousSDTrack();
 uint32_t currentPlaybackPercent();

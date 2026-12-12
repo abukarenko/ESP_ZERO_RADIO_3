@@ -1,0 +1,338 @@
+#include "SmartDisplay.h"
+#include "DisplayInput.h"
+#include "Command.h"
+#include "WiFiRadio.h"
+#include <WiFiUdp.h>
+#include <atomic>
+
+namespace {
+struct Config {
+  uint32_t ip;
+  uint16_t port;
+  bool enabled;
+};
+constexpr int rows = 5;
+struct Page {
+  bool open, sd;
+  int number, count;
+  uint16_t ids[rows];
+  char labels[rows][38];
+};
+Page page{};
+std::atomic<int> listRequest(0);
+struct State {
+  Page list;
+  uint16_t selected;
+  char name[38], title[39];
+  bool playing, paused, sd;
+  uint8_t levels[3];
+};
+using displayInput::Input;
+struct TimedInput { Input event; uint32_t at; };
+QueueHandle_t states, inputs[4], configs;
+Preferences prefs;
+std::atomic<bool> online(false);
+WiFiUDP udp;
+Config peer;
+bool ready;
+const char *levels[] = {"volume", "bass", "treble"};
+
+void touch(const char *line) {
+  if (!ready) return;
+  TimedInput e{{},millis()};
+  static displayInput::Filter filter;
+  if (filter.accept(line,e.at,e.event)) {
+    int slot = e.event.id >= 20 && e.event.id <= 22 ? e.event.id - 19 : 0;
+    xQueueOverwrite(inputs[slot], &e);
+  }
+}
+
+void disconnectPanel() {
+  online = false;
+  ready = false;
+  for (auto q : inputs) xQueueReset(q);
+  udp.stop();
+}
+
+// Events and replies share the same UDP endpoint.
+bool receive(const char *expected) {
+  int size = udp.parsePacket();
+  if (!size) return false;
+  char buf[256];
+  int len = udp.read(buf, sizeof(buf)-1);
+  udp.flush();
+  if (len <= 0 || size != len || udp.remoteIP() != IPAddress(peer.ip) ||
+      udp.remotePort() != peer.port) return false;
+  buf[len] = 0;
+  char *ctx = nullptr;
+  bool ack = false;
+  for (char *s = strtok_r(buf, "\r\n", &ctx); s; s = strtok_r(nullptr, "\r\n", &ctx)) {
+    if (!strncmp(s, "EV|", 3)) touch(s);
+    else if (expected && !strcmp(s,expected)) ack = true;
+  }
+  return ack;
+}
+
+bool sendDisplay(const String &cmd) {
+  String expected = cmd == "?" ? String("ready") : "OK|" + cmd;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (!udp.beginPacket(IPAddress(peer.ip), peer.port)) return false;
+    udp.print(cmd);
+    if (!udp.endPacket()) return false;
+    uint32_t start = millis();
+    while (millis() - start < 450) {
+      if (uxQueueMessagesWaiting(configs)) return false;
+      if (receive(expected.c_str())) return true;
+      delay(5);
+    }
+  }
+  return false;
+}
+
+bool drawList(const State &s) {
+  const Page &p = s.list;
+  String title = p.sd ? "SD FILES  " : "STATIONS  ";
+  title += String(p.number+1) + "/" + String((p.count+rows-1)/rows);
+  if (!sendDisplay("BT|37|216|6|98|38|BACK|0x1947|0x4D7F|0xFFFF|2|2|C|C") ||
+      !sendDisplay("BT|35|328|8|66|56|<<|0x1947|0x4D7F|0xFFFF|2|2|C|C") ||
+      !sendDisplay("BT|36|402|8|66|56|>>|0x1947|0x4D7F|0xFFFF|2|2|C|C")) return false;
+  if (!p.count) title = p.sd ? "NO SD FILES" : "NO STATIONS";
+  if (!sendDisplay("TX|2|12|48|" + title + "|0xFFE0|0x0000|2|178|24|L|C")) return false;
+  for (int i=0; i<rows && p.ids[i]; ++i) {
+    String label = String(p.ids[i]) + "   " + p.labels[i];
+    bool active = s.sd == p.sd && s.selected == p.ids[i];
+    if (!sendDisplay("BT|" + String(30+i) + "|12|" + String(78+i*48) +
+                     "|456|43|" + label + (active ? "|0x036C" : "|0x1947") +
+                     "|0x4D7F|0xFFFF|2|2|L|C")) return false;
+  }
+  return true;
+}
+
+bool draw(const State &s, const State &old) {
+  if (!ready) {
+    if (!sendDisplay("CL|0x0000") || !sendDisplay("SW|0") ||
+        !sendDisplay("TX|1|12|8|ESP ZERO RADIO 3|0xFFFF|0x0000|2|300|34|L|C")) return false;
+    if (s.list.open) return drawList(s);
+    const char *scene[] = {
+      "BT|14|216|6|98|38|LIST|0x036C|0x07E0|0xFFFF|2|2|C|C",
+      "BT|10|12|144|130|48|<<|0x1947|0x4D7F|0xFFFF|2|2|C|C",
+      "BT|12|338|144|130|48|>>|0x1947|0x4D7F|0xFFFF|2|2|C|C",
+      "TX|40|12|208|VOLUME|0xBDF7|0x0000|2|84|24|L|C",
+      "TX|41|12|246|BASS|0xBDF7|0x0000|2|84|24|L|C",
+      "TX|42|12|284|TREBLE|0xBDF7|0x0000|2|84|24|L|C"
+    };
+    for (auto cmd : scene) if (!sendDisplay(cmd)) return false;
+  }
+  if (s.list.open) return s.selected == old.selected && s.sd == old.sd ? true : drawList(s);
+  if (!ready || s.paused != old.paused || s.playing != old.playing || s.sd != old.sd) {
+    String status = s.sd ? "SD  " : "RADIO  ";
+    status += s.paused ? "PAUSED" : s.playing ? "PLAYING" : "STOPPED";
+    if (!sendDisplay("TX|2|12|48|" + status + "|0x07E0|0x0000|2|178|24|L|C") ||
+        !sendDisplay(String("BT|13|330|8|138|56|") + (s.sd ? "RADIO" : "SD") +
+                     "|0x8200|0xFC10|0xFFFF|2|2|C|C") ||
+        !sendDisplay(String("BT|11|156|144|168|48|") + (s.paused ? "RESUME" : "PAUSE") +
+                     "|0x034C|0x07E0|0xFFFF|2|2|C|C")) return false;
+  }
+  if ((!ready || strcmp(s.name,old.name)) &&
+      !sendDisplay(String("TX|3|12|78|") + s.name + "|0xFFE0|0x0000|2|456|24|L|C")) return false;
+  if ((!ready || strcmp(s.title,old.title)) &&
+      !sendDisplay(String("TX|4|12|108|") + s.title + "|0xFFFF|0x0000|2|456|24|L|C")) return false;
+  for (int i=0; i<3; ++i) {
+    if (ready && s.levels[i] == old.levels[i]) continue;
+    if (!sendDisplay("TR|" + String(20+i) + "|100|" + String(208+i*38) +
+                     "|368|24|" + String(s.levels[i]) + "|100|0x2104|0xFFFF|0x07E0")) return false;
+  }
+  return true;
+}
+
+void displayTask(void *) {
+  State old{}, s{};
+  bool pulse = false;
+  uint32_t heartbeat = 0;
+  for (;;) {
+    if (xQueueReceive(configs, &peer, 0) || WiFi.status() != WL_CONNECTED || !peer.enabled) {
+      disconnectPanel();
+      delay(200);
+      continue;
+    }
+    if (!xQueuePeek(states, &s, 0)) { delay(20); continue; }
+    if (!ready && (!udp.begin(0) || !sendDisplay("?"))) {
+      disconnectPanel();
+      delay(500);
+      continue;
+    }
+    receive(nullptr);
+    if (s.list.open != old.list.open || s.list.number != old.list.number ||
+        s.list.sd != old.list.sd) {
+      ready = false;
+      for (auto q : inputs) xQueueReset(q);
+    }
+    bool ok = draw(s, old);
+    if (ok && (!ready || millis() - heartbeat >= 1000)) {
+      pulse = !pulse;
+      ok = sendDisplay(pulse ? "TX|5|194|48|CONNECT *|0x07E0|0x0000|2|124|24|C|C"
+                             : "TX|5|194|48|CONNECT -|0x07E0|0x0000|2|124|24|C|C");
+      heartbeat = millis();
+    }
+    if (!ok) {
+      disconnectPanel();
+      delay(500);
+      continue;
+    }
+    old = s;
+    ready = true;
+    online = true;
+    delay(3);
+  }
+}
+
+void copyLabel(char *out, size_t capacity, const char *src) {
+  size_t i = 0;
+  while (i+1 < capacity && src[i]) {
+    char c = src[i];
+    out[i++] = c >= 32 && c <= 126 && c != '|' ? c : ' ';
+  }
+  if (!i) out[i++] = '-';
+  out[i] = 0;
+}
+
+// Keep only one page in RAM. IDs follow the existing slot and play commands.
+void loadPage(bool sd, int number) {
+  page = {};
+  page.open = true;
+  page.sd = sd;
+  page.number = number;
+  auto add = [&](uint16_t id, const char *name) {
+    int row = page.count++ - number * rows;
+    if (row < 0 || row >= rows) return;
+    page.ids[row] = id;
+    copyLabel(page.labels[row],sizeof(page.labels[row]),name);
+  };
+  if (sd && sdMounted) {
+    File root = SD.open("/");
+    if (root && root.isDirectory()) {
+      for (File f = root.openNextFile(); f && page.count < 999; f = root.openNextFile()) {
+        if (!f.isDirectory() && isSDAudioFileName(f.name())) add(page.count+1,f.name());
+        f.close();
+      }
+    }
+  } else if (!sd) {
+    for (size_t i=0; i<STATION_COUNT; ++i) {
+      if (stations[i].url[0]) add(i+1,stations[i].name);
+    }
+  }
+  if (number && !page.ids[0]) loadPage(sd,0);
+}
+
+void openList(bool sd) {
+  int offset = 0;
+  if (sd && sdFilePlayback && currentSDTrackIndex) offset = currentSDTrackIndex-1;
+  if (!sd && !sdFilePlayback && !isDirectStation) {
+    for (int i=0; i<currentStation; ++i) if (stations[i].url[0]) ++offset;
+  }
+  loadPage(sd,offset/rows);
+}
+
+void handleList(int id) {
+  if (id == 37) page = {};
+  else if (id == 35 || id == 36) {
+    int pages = (page.count+rows-1)/rows;
+    if (pages > 1) loadPage(page.sd,(page.number+pages+(id==35 ? -1 : 1))%pages);
+  } else if (id >= 30 && id < 30+rows && page.ids[id-30]) {
+    char cmd[24];
+    snprintf(cmd,sizeof(cmd),"%s %u",page.sd ? "play" : "slot",page.ids[id-30]);
+    page = {};
+    processCommand(cmd);
+  }
+}
+
+Config settings() {
+  return {prefs.getUInt("ip", uint32_t(IPAddress(192,168,0,222))),
+          prefs.getUShort("port",4210), prefs.getBool("on",true)};
+}
+}
+
+void startSmartDisplay() {
+  if (!prefs.begin("smartdisplay",false)) return;
+  states = xQueueCreate(1,sizeof(State));
+  for (auto &q : inputs) {
+    q = xQueueCreate(1,sizeof(TimedInput));
+    if (!q) return;
+  }
+  configs = xQueueCreate(1,sizeof(Config));
+  if (!states || !configs ||
+      xTaskCreatePinnedToCore(displayTask,"smartDisplay",6144,nullptr,1,nullptr,ARDUINO_RUNNING_CORE) != pdPASS) {
+    configs = nullptr;
+    return;
+  }
+  Config cfg = settings();
+  xQueueOverwrite(configs,&cfg);
+}
+
+void displayCommand(const String &cmd) {
+  if (!configs) { Serial.println("Display unavailable"); return; }
+  if (cmd == "display stations") { listRequest = 1; return; }
+  if (cmd == "display files") { listRequest = 2; return; }
+  if (cmd == "display back") { listRequest = 3; return; }
+  IPAddress addr;
+  String port = cmd.substring(13);
+  if (cmd == "display on" || cmd == "display off") prefs.putBool("on",cmd == "display on");
+  else if (cmd.startsWith("display ip ") && addr.fromString(cmd.substring(11)) && addr[0] && addr[0]<224)
+    prefs.putUInt("ip",uint32_t(addr));
+  else if (cmd.startsWith("display port ") && port.toInt()>0 && port.toInt()<=65535 && String(port.toInt())==port)
+    prefs.putUShort("port",port.toInt());
+  else if (cmd != "display" && cmd != "display status" && cmd != "display reload") {
+    Serial.println("display status|on|off|reload|ip <IPv4>|port <1..65535>");
+    return;
+  }
+  Config cfg = settings();
+  if (cmd != "display" && cmd != "display status") {
+    online = false;
+    xQueueOverwrite(configs,&cfg);
+  }
+  Serial.printf("Display %s %s:%u\r\n", !cfg.enabled ? "OFF" : online ? "ONLINE" : "OFFLINE",
+                IPAddress(cfg.ip).toString().c_str(),cfg.port);
+}
+
+// Run commands in the same context as TCP. Only pass copied data to the UDP task.
+void serviceSmartDisplay() {
+  if (!configs) return;
+  static uint32_t last;
+  if (millis()-last < 100) return;
+  last = millis();
+  int request = listRequest.exchange(0);
+  if (request == 3) page = {};
+  else if (request) openList(request == 2);
+  for (int i=0; i<4 && online; ++i) {
+    TimedInput input;
+    if (!xQueueReceive(inputs[i],&input,0) || millis()-input.at > 400) continue;
+    const Input &e = input.event;
+    if (page.open) { handleList(e.id); break; }
+    if (e.id == 14) { openList(sdFilePlayback); break; }
+    if (e.id >= 30) continue;
+    char cmd[24];
+    if (i) snprintf(cmd,sizeof(cmd),"%s %d",levels[i-1],e.value);
+    else {
+      strcpy(cmd,e.id == 13 ? (sdFilePlayback ? "slot" : "play last") :
+             e.id == 10 ? "prev" : e.id == 12 ? "next" :
+             (playbackPaused || radioMuted) ? "resume" : "pause");
+    }
+    processCommand(cmd);
+  }
+  State s{};
+  s.list = page;
+  s.selected = sdFilePlayback ? currentSDTrackIndex : isDirectStation ? 0 : currentStation+1;
+  s.sd = sdFilePlayback;
+  s.playing = isPlaying;
+  s.paused = playbackPaused || radioMuted;
+  s.levels[0] = volumeLevel;
+  s.levels[1] = bassLevel;
+  s.levels[2] = trebleLevel;
+  size_t prefix = 0;
+  if (s.selected) {
+    prefix = snprintf(s.name,sizeof(s.name),"[%02u] ",unsigned(s.selected));
+  }
+  copyLabel(s.name+prefix,sizeof(s.name)-prefix,s.sd ? sdTrackTitle : activeStation().name);
+  copyLabel(s.title,sizeof(s.title),s.sd ? "microSD" : currentMetaTitle);
+  xQueueOverwrite(states,&s);
+}

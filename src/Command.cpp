@@ -1,6 +1,7 @@
 ﻿#include "Command.h"
 #include "WiFiRadio.h"
 #include "VS1053.h"
+#include "SmartDisplay.h"
 
 
 void trimInPlace(char *text) {
@@ -234,6 +235,10 @@ void processCommand(char *line) {
   String command(line);
   command.trim();
   command.toLowerCase();
+  if (command == "display" || command.startsWith("display ")) {
+    displayCommand(command);
+    return;
+  }
   if (command == "help") { printHelp(); return; }
   if (command == "info") { printInfo(); return; }
   if (command == "meta") { printMeta(); return; }
@@ -304,6 +309,10 @@ void processCommand(char *line) {
     return;
   }
 
+  if (command == "play last") {
+    startSDAudioPlaybackByIndex(radioPrefs.getUShort("sdTrack", 1), true);
+    return;
+  }
   if (command.startsWith("play ") || command.startsWith("playf ")) {
     char *value = line + 6;
     if (command.startsWith("play ")) value = line + 5;

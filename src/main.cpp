@@ -2,6 +2,7 @@
 #include "VS1053.h"
 #include "WiFiRadio.h"
 #include "Command.h"
+#include "SmartDisplay.h"
 
 Preferences wifiPrefs;
 Preferences radioPrefs;
@@ -134,6 +135,7 @@ void setup() {
   }
   applyAudioSettings();
   printHelp();
+  startSmartDisplay();
   startSerialTask();
 
   playbackRequested = true;
@@ -143,6 +145,7 @@ void setup() {
 
 void loop() {
   serviceTCPCommands();
+  serviceSmartDisplay();
   serviceDisplayBanner();
 
   if (sdFilePlayback) {

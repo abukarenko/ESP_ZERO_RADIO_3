@@ -686,10 +686,12 @@ void readStreamToBuffer() {
     return;
   }
 
-  while (isPlaying && radioClient->available() > 0) {
+  // Return to loop() between chunks even when the stream never runs dry.
+  if (isPlaying && radioClient->available() > 0) {
     serviceTCPCommands();
+    if (!isPlaying || sdFilePlayback) return;
     const int count = radioClient->read(networkBuffer, sizeof(networkBuffer));
-    if (count <= 0) break;
+    if (count <= 0) return;
     bytesReceived += count;
 
     size_t offset = 0;
@@ -1650,10 +1652,13 @@ bool startSDAudioPlayback(char *path, bool announceStop) {
     resetVS1053AudioDecoder();
     startAudioTask();
   }
+  if (currentSDTrackIndex && radioPrefs.getUShort("sdTrack", 0) != currentSDTrackIndex) {
+    if (!radioPrefs.putUShort("sdTrack", currentSDTrackIndex)) Serial.println("SD track save failed");
+  }
   return true;
 }
 
-void startSDAudioPlaybackByIndex(uint16_t trackIndex) {
+void startSDAudioPlaybackByIndex(uint16_t trackIndex, bool fallbackToFirst) {
   if (!mountSDCard()) {
     Serial.println("sd=not_mounted");
     Serial.println("Use sd to check the microSD card.");
@@ -1662,8 +1667,11 @@ void startSDAudioPlaybackByIndex(uint16_t trackIndex) {
 
   char path[128];
   if (!findSDTrackPathByIndex(trackIndex, path, sizeof(path))) {
-    Serial.println("Track number not found. Use sd to show the audio file list.");
-    return;
+    if (!fallbackToFirst || trackIndex == 1 || !findSDTrackPathByIndex(1, path, sizeof(path))) {
+      Serial.println("Track number not found. Use sd to show the audio file list.");
+      return;
+    }
+    trackIndex = 1;
   }
 
   if (startSDAudioPlayback(path)) currentSDTrackIndex = trackIndex;
