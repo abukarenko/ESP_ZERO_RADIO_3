@@ -1,4 +1,6 @@
 #include "SmartDisplay.h"
+#include "AlbumArt.h"
+#include <memory>
 #include "DisplayInput.h"
 #include "Command.h"
 #include "WiFiRadio.h"
@@ -21,6 +23,7 @@ struct Page {
 Page page{};
 std::atomic<int> listRequest(0);
 struct State {
+  char path[sizeof(sdAudioFileName)];
   Page list;
   uint16_t selected;
   char name[38], title[39];
@@ -73,8 +76,8 @@ bool receive(const char *expected) {
   return ack;
 }
 
-bool sendDisplay(const String &cmd) {
-  String expected = cmd == "?" ? String("ready") : "OK|" + cmd;
+bool sendDisplay(const String &cmd, String expected = "") {
+  if (!expected.length()) expected = cmd == "?" ? String("ready") : "OK|" + cmd;
   for (int attempt = 0; attempt < 2; ++attempt) {
     if (!udp.beginPacket(IPAddress(peer.ip), peer.port)) return false;
     udp.print(cmd);
@@ -87,6 +90,53 @@ bool sendDisplay(const String &cmd) {
     }
   }
   return false;
+}
+
+// Send one offset-addressed block per pass so touch events and heartbeat keep running.
+void serviceArt(const State &s, bool refresh) {
+  static std::unique_ptr<AlbumArt> art;
+  static size_t offset;
+  static const char path[] = "/images/esp_zero_now.jpg";
+  static char cached[sizeof(s.path)]{};
+  const char *show = "JPG|51|372|210|/images/esp_zero_now.jpg|1/1|0|0|96|96";
+  if (art && refresh) {
+    sendDisplay("FP",String("OK|FP|")+path+"|"+String(offset)+"|"+String(art->size));
+    art.reset();
+  }
+  if (!s.sd || s.list.open) return;
+  if (refresh) {
+    if (*cached && !strcmp(cached,s.path) && sendDisplay(show)) return;
+    cached[0] = 0;
+    sendDisplay("TX|50|372|210|LOADING|0xBDF7|0x0000|2|96|96|C|C");
+    art.reset(new(std::nothrow) AlbumArt);
+    offset = 0;
+    if (!art || !art->load(s.path)) {
+      art.reset();
+      sendDisplay("TX|50|372|210|NO COVER|0xBDF7|0x2104|2|96|96|C|C");
+      return;
+    }
+    if (sendDisplay(String("FW|")+path+"|"+String(art->size))) return;
+  } else if (!art) return;
+  else if (offset < art->size) {
+    const char hex[] = "0123456789ABCDEF";
+    String cmd = "FDO|" + String(offset) + "|";
+    cmd.reserve(150);
+    size_t end = min(offset+64,art->size);
+    while (offset<end) {
+      uint8_t b = art->jpeg[offset++];
+      cmd += hex[b>>4];
+      cmd += hex[b&15];
+    }
+    if (sendDisplay(cmd,"OK|FDO|"+String(offset))) return;
+    sendDisplay("FP",String("OK|FP|")+path+"|"+String(offset)+"|"+String(art->size));
+  } else if (sendDisplay("FE",String("OK|FE|")+path+"|"+String(art->size)) &&
+             sendDisplay(show)) {
+    strlcpy(cached,s.path,sizeof(cached));
+    art.reset();
+    return;
+  }
+  art.reset();
+  sendDisplay("TX|50|372|210|SD ERROR|0xF800|0x2104|2|96|96|C|C");
 }
 
 bool drawList(const State &s) {
@@ -140,7 +190,7 @@ bool draw(const State &s, const State &old) {
   for (int i=0; i<3; ++i) {
     if (ready && s.levels[i] == old.levels[i]) continue;
     if (!sendDisplay("TR|" + String(20+i) + "|100|" + String(208+i*38) +
-                     "|368|24|" + String(s.levels[i]) + "|100|0x2104|0xFFFF|0x07E0")) return false;
+                     (s.sd ? "|258|24|" : "|368|24|") + String(s.levels[i]) + "|100|0x2104|0xFFFF|0x07E0")) return false;
   }
   return true;
 }
@@ -163,7 +213,7 @@ void displayTask(void *) {
     }
     receive(nullptr);
     if (s.list.open != old.list.open || s.list.number != old.list.number ||
-        s.list.sd != old.list.sd) {
+        s.list.sd != old.list.sd || s.sd != old.sd) {
       ready = false;
       for (auto q : inputs) xQueueReset(q);
     }
@@ -179,6 +229,7 @@ void displayTask(void *) {
       delay(500);
       continue;
     }
+    serviceArt(s,!ready || strcmp(s.path,old.path));
     old = s;
     ready = true;
     online = true;
@@ -261,7 +312,7 @@ void startSmartDisplay() {
   }
   configs = xQueueCreate(1,sizeof(Config));
   if (!states || !configs ||
-      xTaskCreatePinnedToCore(displayTask,"smartDisplay",6144,nullptr,1,nullptr,ARDUINO_RUNNING_CORE) != pdPASS) {
+      xTaskCreatePinnedToCore(displayTask,"smartDisplay",10240,nullptr,1,nullptr,ARDUINO_RUNNING_CORE) != pdPASS) {
     configs = nullptr;
     return;
   }
@@ -323,6 +374,7 @@ void serviceSmartDisplay() {
   s.list = page;
   s.selected = sdFilePlayback ? currentSDTrackIndex : isDirectStation ? 0 : currentStation+1;
   s.sd = sdFilePlayback;
+  if (s.sd) strlcpy(s.path,sdAudioFileName,sizeof(s.path));
   s.playing = isPlaying;
   s.paused = playbackPaused || radioMuted;
   s.levels[0] = volumeLevel;

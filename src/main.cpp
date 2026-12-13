@@ -3,6 +3,31 @@
 #include "WiFiRadio.h"
 #include "Command.h"
 #include "SmartDisplay.h"
+#include <ArduinoOTA.h>
+
+static void serviceOTA() {
+  static bool running = false;
+  if (WiFi.status() != WL_CONNECTED) {
+    if (running) ArduinoOTA.end();
+    running = false;
+    return;
+  }
+  if (!running) {
+    ArduinoOTA.setHostname("Radio-Z3");
+    ArduinoOTA.setPasswordHash(RADIO_OTA_HASH);
+    ArduinoOTA.onStart([] {
+      stopPlayback();
+      displayStatus("OTA", "Updating...");
+    });
+    ArduinoOTA.onError([](ota_error_t error) {
+      Serial.printf("OTA error %u\r\n", unsigned(error));
+      if (error != OTA_AUTH_ERROR && error != OTA_BEGIN_ERROR) ESP.restart();
+    });
+    ArduinoOTA.begin();
+    running = true;
+  }
+  ArduinoOTA.handle();
+}
 
 Preferences wifiPrefs;
 Preferences radioPrefs;
@@ -110,11 +135,11 @@ void setup() {
   //  while (true) delay(1000);
   }
 
-  audioBuffer = xStreamBufferCreate(AUDIO_BUFFER_SIZE, VS1053_CHUNK_SIZE);
+  initAudioBuffer();
   if (!audioBuffer) {
     Serial.println("Audio buffer creation failed");
     displayStatus("BUFFER ERROR", "No RAM");
-   // while (true) delay(1000);
+    while (true) delay(1000);
   }
 
   if (!LittleFS.begin(true)) {
@@ -144,6 +169,7 @@ void setup() {
 }
 
 void loop() {
+  serviceOTA();
   serviceTCPCommands();
   serviceSmartDisplay();
   serviceDisplayBanner();

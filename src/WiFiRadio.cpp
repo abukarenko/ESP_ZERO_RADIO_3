@@ -458,6 +458,7 @@ bool connectWiFi() {
   displayStatus("WiFi", "Connecting...");
   Serial.println("WiFi connecting...");
 
+  WiFi.setHostname("Radio-Z3");
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
 
@@ -590,6 +591,7 @@ bool connectStream() {
   bytesReceived = 0;
   bytesPlayed = 0;
   nextSDProgressAt = millis() + 3000;
+  primeStreamBuffer();
   isPlaying = true;
   playbackPaused = false;
   displayCurrentStation("PLAYING");
@@ -1460,17 +1462,23 @@ constexpr size_t COVER_RAW_CHUNK_BYTES = 144;
 
 bool skipID3TerminatedText(File &file, uint32_t &position, uint32_t end, uint8_t encoding) {
   const bool twoByte = encoding == 1 || encoding == 2;
-  uint8_t previous = 0xFF;
   while (position < end) {
     const int value = file.read();
     if (value < 0) return false;
     ++position;
     if (!twoByte && value == 0) return true;
-    if (twoByte && previous == 0 && value == 0) return true;
-    previous = static_cast<uint8_t>(value);
+    if (twoByte) {
+      if (position >= end) return false;
+      int second = file.read();
+      if (second < 0) return false;
+      ++position;
+      if (!value && !second) return true;
+    }
   }
   return false;
 }
+
+}  // namespace
 
 bool findID3Cover(File &file, uint32_t &dataOffset, uint32_t &dataSize,
                   char *mime, size_t mimeSize) {
@@ -1521,8 +1529,6 @@ bool findID3Cover(File &file, uint32_t &dataOffset, uint32_t &dataSize,
   return false;
 }
 
-}  // namespace
-
 void printSDCover(uint16_t trackIndex) {
   if (!mountSDCard()) {
     Serial.printf("COVER|ERR|%u|SD_NOT_MOUNTED\r\n", trackIndex);
@@ -1566,7 +1572,7 @@ void printSDCover(uint16_t trackIndex) {
       break;
     }
     size_t encodedLength = 0;
-    if (mbedtls_base64_encode(encoded, sizeof(encoded) - 1, &encodedLength, input, count) != 0) {
+    if (mbedtls_base64_encode(encoded, sizeof(encoded), &encodedLength, input, count) != 0) {
       failed = true;
       break;
     }
@@ -1763,7 +1769,9 @@ void readSDFileToBuffer() {
     return;
   }
 
-  while (isPlaying && sdFilePlayback && xStreamBufferSpacesAvailable(audioBuffer) >= sizeof(sdBuffer)) {
+  while (isPlaying && sdFilePlayback &&
+         xStreamBufferBytesAvailable(audioBuffer) <= AUDIO_BUFFER_SIZE - sizeof(sdBuffer) &&
+         xStreamBufferSpacesAvailable(audioBuffer) >= sizeof(sdBuffer)) {
     const int count = sdAudioFile.read(sdBuffer, sizeof(sdBuffer));
     if (count > 0) {
       bytesReceived += count;

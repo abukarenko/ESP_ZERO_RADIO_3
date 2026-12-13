@@ -2,6 +2,7 @@
 #include "WiFiRadio.h"
 #include "VS1053.h"
 #include "SmartDisplay.h"
+#include <esp_netif.h>
 
 
 void trimInPlace(char *text) {
@@ -41,8 +42,13 @@ void printInfo() {
   Serial.printf("per_auto=%u\r\n", progressAutoPrint ? 1 : 0);
   Serial.printf("wifi=%s\r\n", wifiManuallyStopped ? "off" : (WiFi.status() == WL_CONNECTED ? "connected" : "disconnected"));
   Serial.printf("wifi_slot=%u\r\n", activeWifiSlot + 1);
+  const char *host = nullptr;
+  auto *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+  if (sta && esp_netif_get_hostname(sta, &host) == ESP_OK && host)
+    Serial.printf("hostname=%s\r\n", host);
   Serial.printf("wifi_ssid=%s\r\n", wifiSsids[activeWifiSlot].isEmpty() ? "<empty>" : wifiSsids[activeWifiSlot].c_str());
-  Serial.printf("buffer=%u/%u\r\n", static_cast<unsigned>(xStreamBufferBytesAvailable(audioBuffer)), AUDIO_BUFFER_SIZE);
+  printBufferStatus();
+  Serial.printf("ota=Radio-Z3.local:3232 ip=%s\r\n", WiFi.localIP().toString().c_str());
   Serial.printf("heap_free=%lu\r\n", static_cast<unsigned long>(ESP.getFreeHeap()));
   Serial.printf("heap_min_free=%lu\r\n", static_cast<unsigned long>(ESP.getMinFreeHeap()));
   Serial.printf("heap_max_alloc=%lu\r\n", static_cast<unsigned long>(ESP.getMaxAllocHeap()));

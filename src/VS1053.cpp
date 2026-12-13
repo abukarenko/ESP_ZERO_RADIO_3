@@ -1,5 +1,47 @@
 ﻿#include "VS1053.h"
 #include "WiFiRadio.h"
+#include "StreamReserve.h"
+#include <atomic>
+
+namespace {
+size_t capacity = AUDIO_BUFFER_SIZE;
+bool externalBuffer = false;
+std::atomic<bool> primeRequested(false);
+std::atomic<bool> buffering(false);
+std::atomic<uint32_t> underruns(0);
+}
+
+void initAudioBuffer() {
+  static StaticStreamBuffer_t control;
+  constexpr size_t large = 512 * 1024;
+  if (psramFound()) {
+    auto *storage = static_cast<uint8_t *>(ps_malloc(large + 1));
+    if (storage) {
+      audioBuffer = xStreamBufferCreateStatic(large + 1, VS1053_CHUNK_SIZE, storage, &control);
+      if (audioBuffer) {
+        capacity = large;
+        externalBuffer = true;
+        return;
+      }
+      free(storage);
+    }
+  }
+  audioBuffer = xStreamBufferCreate(AUDIO_BUFFER_SIZE, VS1053_CHUNK_SIZE);
+}
+
+void primeStreamBuffer() {
+  primeRequested = true;
+}
+
+void printBufferStatus() {
+  unsigned used = xStreamBufferBytesAvailable(audioBuffer);
+  Serial.printf("buffer=%u/%u\r\n", used, unsigned(capacity));
+  Serial.printf("buffer_memory=%s psram=%u\r\n", externalBuffer ? "PSRAM" : "RAM", ESP.getPsramSize());
+  if (!sdFilePlayback && isPlaying) {
+    Serial.printf("buffering=%u underruns=%u\r\n", unsigned(buffering.load()), unsigned(underruns.load()));
+    if (currentBitrateKbps) Serial.printf("buffer_ms=%u\r\n", used * 8U / currentBitrateKbps);
+  }
+}
 
 
 void sendAudioToBuffer(const uint8_t *data, size_t length) {
@@ -17,9 +59,27 @@ void sendAudioToBuffer(const uint8_t *data, size_t length) {
 
 void vs1053Task(void *) {
   uint8_t chunk[VS1053_CHUNK_SIZE];
+  StreamReserve reserve;
   while (true) {
-    const size_t count = xStreamBufferReceive(audioBuffer, chunk, sizeof(chunk), pdMS_TO_TICKS(100));
-    if (count == 0) continue;
+    if (!isPlaying) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
+    if (primeRequested.exchange(false)) {
+      reserve = {};
+      underruns = 0;
+    }
+    if (!sdFilePlayback) {
+      if (!reserve.canPlay(xStreamBufferBytesAvailable(audioBuffer),capacity,currentBitrateKbps,millis())) {
+        buffering = true;
+        underruns = reserve.underruns;
+        vTaskDelay(pdMS_TO_TICKS(5));
+        continue;
+      }
+      if (reserve.timed) {
+        buffering = false;
+        reserve.timed = false;
+      }
+    }
+    const size_t count = xStreamBufferReceive(audioBuffer, chunk, sizeof(chunk), 0);
+    if (count == 0) { vTaskDelay(1); continue; }
     bool played = false;
     while (!played) {
       while (!musicPlayer.readyForData()) vTaskDelay(1);

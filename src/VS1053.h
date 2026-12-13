@@ -2,6 +2,10 @@
 
 #include "main.h"
 
+void initAudioBuffer();
+void primeStreamBuffer();
+void printBufferStatus();
+
 void sendAudioToBuffer(const uint8_t *data, size_t length);
 void vs1053Task(void *);
 void startAudioTask();

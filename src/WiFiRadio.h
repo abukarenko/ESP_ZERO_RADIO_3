@@ -42,6 +42,7 @@ void printSDCover(uint16_t trackIndex);
 bool isMP3FileName(const char *name);
 bool isMIDIFileName(const char *name);
 bool isSDAudioFileName(const char *name);
+bool findID3Cover(File &file, uint32_t &offset, uint32_t &size, char *mime, size_t mimeSize);
 bool startSDAudioPlayback(char *path, bool announceStop);
 void startSDAudioPlaybackByIndex(uint16_t trackIndex, bool fallbackToFirst = false);
 bool startNextSDTrack();
