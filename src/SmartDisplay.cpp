@@ -5,6 +5,7 @@
 #include "Command.h"
 #include "WiFiRadio.h"
 #include <WiFiUdp.h>
+#include <ESPmDNS.h>
 #include <atomic>
 
 namespace {
@@ -12,6 +13,7 @@ struct Config {
   uint32_t ip;
   uint16_t port;
   bool enabled;
+  bool automatic;
 };
 constexpr int rows = 5;
 struct Page {
@@ -35,6 +37,8 @@ struct TimedInput { Input event; uint32_t at; };
 QueueHandle_t states, inputs[4], configs;
 Preferences prefs;
 std::atomic<bool> online(false);
+std::atomic<uint32_t> activeIP(0);
+std::atomic<bool> resolved(false);
 WiFiUDP udp;
 Config peer;
 bool ready;
@@ -72,6 +76,10 @@ bool receive(const char *expected) {
   for (char *s = strtok_r(buf, "\r\n", &ctx); s; s = strtok_r(nullptr, "\r\n", &ctx)) {
     if (!strncmp(s, "EV|", 3)) touch(s);
     else if (expected && !strcmp(s,expected)) ack = true;
+    else if (expected && !strcmp(expected,"SHOWIP") && !strncmp(s,"IP|",3)) {
+      const char *host = strstr(s,"|HOST|");
+      ack = host && !strcasecmp(host+6,"Smart-Display");
+    }
   }
   return ack;
 }
@@ -195,21 +203,45 @@ bool draw(const State &s, const State &old) {
   return true;
 }
 
+bool connectPanel(const Config &cfg) {
+  if (!udp.begin(0)) return false;
+  peer = cfg;
+  resolved = false;
+  if (cfg.automatic) {
+    // ArduinoOTA starts mDNS. Only resolve while disconnected, never on heartbeat.
+    IPAddress found = MDNS.queryHost("Smart-Display",1200);
+    if (uxQueueMessagesWaiting(configs)) return false;
+    if (uint32_t(found) && found[0] && found[0] < 224) {
+      peer.ip = uint32_t(found);
+      resolved = true;
+    }
+    // A DHCP lease may have been reassigned. Check identity before clearing the screen.
+    if (!peer.ip || !sendDisplay("SHOWIP","SHOWIP")) return false;
+    if (peer.ip != cfg.ip) prefs.putUInt("lastIP",peer.ip);
+  } else if (!sendDisplay("?")) return false;
+  activeIP = peer.ip;
+  return true;
+}
+
 void displayTask(void *) {
+  Config cfg{};
   State old{}, s{};
   bool pulse = false;
   uint32_t heartbeat = 0;
   for (;;) {
-    if (xQueueReceive(configs, &peer, 0) || WiFi.status() != WL_CONNECTED || !peer.enabled) {
+    if (xQueueReceive(configs, &cfg, 0) || WiFi.status() != WL_CONNECTED || !cfg.enabled) {
       disconnectPanel();
       delay(200);
       continue;
     }
     if (!xQueuePeek(states, &s, 0)) { delay(20); continue; }
-    if (!ready && (!udp.begin(0) || !sendDisplay("?"))) {
-      disconnectPanel();
-      delay(500);
-      continue;
+    if (!ready) {
+      if (!connectPanel(cfg)) {
+        disconnectPanel();
+        delay(500);
+        continue;
+      }
+      cfg.ip = peer.ip;
     }
     receive(nullptr);
     if (s.list.open != old.list.open || s.list.number != old.list.number ||
@@ -298,8 +330,10 @@ void handleList(int id) {
 }
 
 Config settings() {
-  return {prefs.getUInt("ip", uint32_t(IPAddress(192,168,0,222))),
-          prefs.getUShort("port",4210), prefs.getBool("on",true)};
+  bool automatic = prefs.getBool("auto",true);
+  uint32_t ip = prefs.getUInt("ip",0);
+  return {automatic ? prefs.getUInt("lastIP",ip) : ip,
+          prefs.getUShort("port",4210), prefs.getBool("on",true), automatic};
 }
 }
 
@@ -328,12 +362,15 @@ void displayCommand(const String &cmd) {
   IPAddress addr;
   String port = cmd.substring(13);
   if (cmd == "display on" || cmd == "display off") prefs.putBool("on",cmd == "display on");
-  else if (cmd.startsWith("display ip ") && addr.fromString(cmd.substring(11)) && addr[0] && addr[0]<224)
+  else if (cmd == "display auto") prefs.putBool("auto",true);
+  else if (cmd.startsWith("display ip ") && addr.fromString(cmd.substring(11)) && addr[0] && addr[0]<224) {
     prefs.putUInt("ip",uint32_t(addr));
+    prefs.putBool("auto",false);
+  }
   else if (cmd.startsWith("display port ") && port.toInt()>0 && port.toInt()<=65535 && String(port.toInt())==port)
     prefs.putUShort("port",port.toInt());
   else if (cmd != "display" && cmd != "display status" && cmd != "display reload") {
-    Serial.println("display status|on|off|reload|ip <IPv4>|port <1..65535>");
+    Serial.println("display status|on|off|reload|auto|ip <IPv4>|port <1..65535>");
     return;
   }
   Config cfg = settings();
@@ -341,8 +378,11 @@ void displayCommand(const String &cmd) {
     online = false;
     xQueueOverwrite(configs,&cfg);
   }
-  Serial.printf("Display %s %s:%u\r\n", !cfg.enabled ? "OFF" : online ? "ONLINE" : "OFFLINE",
-                IPAddress(cfg.ip).toString().c_str(),cfg.port);
+  bool connected = online.load();
+  const char *mode = !cfg.automatic ? "manual" : !connected ? "auto" : resolved ? "mDNS" : "cache";
+  Serial.printf("Display %s %s:%u mode=%s%s\r\n", !cfg.enabled ? "OFF" : connected ? "ONLINE" : "OFFLINE",
+                IPAddress(connected ? activeIP.load() : cfg.ip).toString().c_str(),cfg.port,
+                mode,cfg.automatic ? " host=Smart-Display.local" : "");
 }
 
 // Run commands in the same context as TCP. Only pass copied data to the UDP task.

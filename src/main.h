@@ -254,7 +254,7 @@ void serviceTCPCommands();
 
 inline void printHelp() {
   Serial.println("Commands:");
-  Serial.println("  display status|on|off|reload|ip <IPv4>|port <1..65535>");
+  Serial.println("  display status|on|off|reload|auto|ip <IPv4>|port <1..65535>");
   Serial.println("  display stations|files|back");
   Serial.println("  help                         show this command list");
   Serial.println("  info                         show player, buffer and WiFi status");
