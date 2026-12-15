@@ -33,6 +33,11 @@ void primeStreamBuffer() {
   primeRequested = true;
 }
 
+BufferStats bufferStats() {
+  return {uint32_t(xStreamBufferBytesAvailable(audioBuffer)), uint32_t(capacity),
+          underruns.load(), buffering.load()};
+}
+
 void printBufferStatus() {
   unsigned used = xStreamBufferBytesAvailable(audioBuffer);
   Serial.printf("buffer=%u/%u\r\n", used, unsigned(capacity));

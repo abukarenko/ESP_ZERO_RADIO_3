@@ -48,6 +48,7 @@ void printInfo() {
     Serial.printf("hostname=%s\r\n", host);
   Serial.printf("wifi_ssid=%s\r\n", wifiSsids[activeWifiSlot].isEmpty() ? "<empty>" : wifiSsids[activeWifiSlot].c_str());
   printBufferStatus();
+  if (!sdFilePlayback) printStreamHealth();
   Serial.printf("ota=Radio-Z3.local:3232 ip=%s\r\n", WiFi.localIP().toString().c_str());
   Serial.printf("heap_free=%lu\r\n", static_cast<unsigned long>(ESP.getFreeHeap()));
   Serial.printf("heap_min_free=%lu\r\n", static_cast<unsigned long>(ESP.getMinFreeHeap()));

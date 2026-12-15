@@ -5,6 +5,11 @@
 void initAudioBuffer();
 void primeStreamBuffer();
 void printBufferStatus();
+struct BufferStats {
+  uint32_t used, capacity, underruns;
+  bool buffering;
+};
+BufferStats bufferStats();
 
 void sendAudioToBuffer(const uint8_t *data, size_t length);
 void vs1053Task(void *);

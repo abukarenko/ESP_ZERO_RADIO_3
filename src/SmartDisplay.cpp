@@ -4,6 +4,7 @@
 #include "DisplayInput.h"
 #include "Command.h"
 #include "WiFiRadio.h"
+#include "VS1053.h"
 #include <WiFiUdp.h>
 #include <ESPmDNS.h>
 #include <atomic>
@@ -25,6 +26,10 @@ struct Page {
 Page page{};
 std::atomic<int> listRequest(0);
 struct State {
+  bool diagnostics;
+  BufferStats buffer;
+  uint32_t stalls;
+  uint16_t kbps;
   char path[sizeof(sdAudioFileName)];
   Page list;
   uint16_t selected;
@@ -106,21 +111,21 @@ void serviceArt(const State &s, bool refresh) {
   static size_t offset;
   static const char path[] = "/images/esp_zero_now.jpg";
   static char cached[sizeof(s.path)]{};
-  const char *show = "JPG|51|372|210|/images/esp_zero_now.jpg|1/1|0|0|96|96";
+  const char *show = "JPG|51|372|201|/images/esp_zero_now.jpg|1/1|0|0|96|96";
   if (art && refresh) {
     sendDisplay("FP",String("OK|FP|")+path+"|"+String(offset)+"|"+String(art->size));
     art.reset();
   }
-  if (!s.sd || s.list.open) return;
+  if (!s.sd || s.list.open || s.diagnostics) return;
   if (refresh) {
     if (*cached && !strcmp(cached,s.path) && sendDisplay(show)) return;
     cached[0] = 0;
-    sendDisplay("TX|50|372|210|LOADING|0xBDF7|0x0000|2|96|96|C|C");
+    sendDisplay("TX|50|372|201|LOADING|0xBDF7|0x0000|2|96|96|C|C");
     art.reset(new(std::nothrow) AlbumArt);
     offset = 0;
     if (!art || !art->load(s.path)) {
       art.reset();
-      sendDisplay("TX|50|372|210|NO COVER|0xBDF7|0x2104|2|96|96|C|C");
+      sendDisplay("TX|50|372|201|NO COVER|0xBDF7|0x2104|2|96|96|C|C");
       return;
     }
     if (sendDisplay(String("FW|")+path+"|"+String(art->size))) return;
@@ -144,7 +149,7 @@ void serviceArt(const State &s, bool refresh) {
     return;
   }
   art.reset();
-  sendDisplay("TX|50|372|210|SD ERROR|0xF800|0x2104|2|96|96|C|C");
+  sendDisplay("TX|50|372|201|SD ERROR|0xF800|0x2104|2|96|96|C|C");
 }
 
 bool drawList(const State &s) {
@@ -166,38 +171,85 @@ bool drawList(const State &s) {
   return true;
 }
 
+bool drawStats(const State &s) {
+  static unsigned column, previous;
+  if (!ready) {
+    column = 0;
+    const char *labels[] = {
+      "BT|37|370|6|98|40|BACK|0x1947|0x4D7F|0xFFFF|2|2|C|C",
+      "TX|6|180|10|DIAGNOSTICS|0x4D7F|0x0000|2|180|26|C|C",
+      "TX|7|4|86|100%|0xBDF7|0x0000|1|38|12|R|C",
+      "TX|8|4|148|50%|0xBDF7|0x0000|1|38|12|R|C",
+      "TX|9|4|208|0%|0xBDF7|0x0000|1|38|12|R|C",
+      "TX|15|48|220|0s                15s              30s              45s            60s|0xBDF7|0x0000|1|420|14|L|C"
+    };
+    for (auto cmd : labels) if (!sendDisplay(cmd)) return false;
+  }
+  const auto &b = s.buffer;
+  unsigned percent = (b.used*100U + b.capacity/2) / b.capacity;
+  String fill = String("BUFFER ") + percent + "%   " + (b.used/1024) + "/" + (b.capacity/1024) + " KiB";
+  if (!sendDisplay("TX|16|12|52|" + fill + "|0x07E0|0x0000|2|456|28|L|C")) return false;
+
+  // Sweep once a minute. Only the current and previous bars change.
+  auto bar = [](unsigned index, unsigned level, bool current) {
+    const char *color = level < 10 ? "0xF800" : level < 25 ? "0xFFE0" : "0x07E0";
+    return sendDisplay("VP|" + String(100+index) + "|" + String(48+7*index) +
+                       "|90|7|128|" + level + "|" + color + "|0x1082|" + (current ? "0xFFFF" : "0x1082"));
+  };
+  if (ready && !bar((column+59)%60,previous,false)) return false;
+  if (!bar(column,percent,true)) return false;
+  previous = percent;
+  column = (column+1)%60;
+
+  String rate = s.kbps ? String(s.kbps) : String("--");
+  String seconds = s.kbps ? String(b.used*0.008f/s.kbps,1) : String("--");
+  String metrics = s.sd ? String("SD   LOCAL PLAYBACK") : rate + " kbps     RESERVE " + seconds + " s";
+  String counts = String("UNDERRUNS ") + (s.sd ? String("--") : String(b.underruns)) + "    STALLS " + s.stalls;
+  const char *status = s.paused ? "PAUSED" : !s.playing ? "STOPPED" :
+                       s.sd ? "SD PLAYING" : b.buffering ? "BUFFERING" : "RADIO PLAYING";
+  return sendDisplay("TX|17|12|238|" + metrics + "|0xFFFF|0x0000|2|456|26|L|C") &&
+         sendDisplay("TX|18|12|268|" + counts + "|0xFFE0|0x0000|2|456|26|L|C") &&
+         sendDisplay(String("TX|2|10|300|") + status + "|0x07E0|0x0000|1|150|15|L|C");
+}
+
 bool draw(const State &s, const State &old) {
   if (!ready) {
     if (!sendDisplay("CL|0x0000") || !sendDisplay("SW|0") ||
-        !sendDisplay("TX|1|12|8|ESP ZERO RADIO 3|0xFFFF|0x0000|2|300|34|L|C")) return false;
+        !sendDisplay(s.list.open ? "TX|1|12|8|ESP ZERO RADIO 3|0xFFFF|0x0000|2|300|34|L|C" :
+                                   "TX|1|12|10|ESP ZERO RADIO 3|0xFFFF|0x0000|100|155|26|L|C")) return false;
     if (s.list.open) return drawList(s);
+    if (s.diagnostics) return true;
     const char *scene[] = {
-      "BT|14|216|6|98|38|LIST|0x036C|0x07E0|0xFFFF|2|2|C|C",
+      "BT|14|317|8|72|36|LIST|0x036C|0x07E0|0xFFFF|2|2|C|C",
+      "BR|43|371|60|50|49|SET|0x0000|0x0000|0x0000|8|1|2|C|C",
       "BT|10|12|144|130|48|<<|0x1947|0x4D7F|0xFFFF|2|2|C|C",
       "BT|12|338|144|130|48|>>|0x1947|0x4D7F|0xFFFF|2|2|C|C",
-      "TX|40|12|208|VOLUME|0xBDF7|0x0000|2|84|24|L|C",
-      "TX|41|12|246|BASS|0xBDF7|0x0000|2|84|24|L|C",
-      "TX|42|12|284|TREBLE|0xBDF7|0x0000|2|84|24|L|C"
+      "TX|40|10|208|VOLUME|0xBDF7|0x0000|2|84|24|L|C",
+      "TX|41|10|238|BASS|0xBDF7|0x0000|2|84|24|L|C",
+      "TX|42|10|268|TREBLE|0xBDF7|0x0000|2|84|24|L|C"
     };
     for (auto cmd : scene) if (!sendDisplay(cmd)) return false;
+    if (!sendDisplay("JPG|44|371|60|/images/gear1.jpg|1/1|0|0|50|49") &&
+        !sendDisplay("BR|43|371|60|50|49|SET|0x1947|0x4D7F|0xFFFF|8|1|2|C|C")) return false;
   }
+  if (s.diagnostics) return true;
   if (s.list.open) return s.selected == old.selected && s.sd == old.sd ? true : drawList(s);
   if (!ready || s.paused != old.paused || s.playing != old.playing || s.sd != old.sd) {
     String status = s.sd ? "SD  " : "RADIO  ";
     status += s.paused ? "PAUSED" : s.playing ? "PLAYING" : "STOPPED";
-    if (!sendDisplay("TX|2|12|48|" + status + "|0x07E0|0x0000|2|178|24|L|C") ||
-        !sendDisplay(String("BT|13|330|8|138|56|") + (s.sd ? "RADIO" : "SD") +
+    if (!sendDisplay("TX|2|10|300|" + status + "|0x07E0|0x0000|1|129|19|L|C") ||
+        !sendDisplay(String("BT|13|402|8|70|36|") + (s.sd ? "RADIO" : "SD") +
                      "|0x8200|0xFC10|0xFFFF|2|2|C|C") ||
         !sendDisplay(String("BT|11|156|144|168|48|") + (s.paused ? "RESUME" : "PAUSE") +
                      "|0x034C|0x07E0|0xFFFF|2|2|C|C")) return false;
   }
   if ((!ready || strcmp(s.name,old.name)) &&
-      !sendDisplay(String("TX|3|12|78|") + s.name + "|0xFFE0|0x0000|2|456|24|L|C")) return false;
+      !sendDisplay(String("TX|3|12|110|") + s.name + "|0xFFE0|0x0000|2|456|16|L|C")) return false;
   if ((!ready || strcmp(s.title,old.title)) &&
-      !sendDisplay(String("TX|4|12|108|") + s.title + "|0xFFFF|0x0000|2|456|24|L|C")) return false;
+      !sendDisplay(String("TX|4|12|127|") + s.title + "|0xFFFF|0x0000|2|456|16|L|C")) return false;
   for (int i=0; i<3; ++i) {
     if (ready && s.levels[i] == old.levels[i]) continue;
-    if (!sendDisplay("TR|" + String(20+i) + "|100|" + String(208+i*38) +
+    if (!sendDisplay("TR|" + String(20+i) + "|100|" + String(208+i*30) +
                      (s.sd ? "|258|24|" : "|368|24|") + String(s.levels[i]) + "|100|0x2104|0xFFFF|0x07E0")) return false;
   }
   return true;
@@ -244,7 +296,7 @@ void displayTask(void *) {
       cfg.ip = peer.ip;
     }
     receive(nullptr);
-    if (s.list.open != old.list.open || s.list.number != old.list.number ||
+    if (s.diagnostics != old.diagnostics || s.list.open != old.list.open || s.list.number != old.list.number ||
         s.list.sd != old.list.sd || s.sd != old.sd) {
       ready = false;
       for (auto q : inputs) xQueueReset(q);
@@ -252,9 +304,15 @@ void displayTask(void *) {
     bool ok = draw(s, old);
     if (ok && (!ready || millis() - heartbeat >= 1000)) {
       pulse = !pulse;
-      ok = sendDisplay(pulse ? "TX|5|194|48|CONNECT *|0x07E0|0x0000|2|124|24|C|C"
-                             : "TX|5|194|48|CONNECT -|0x07E0|0x0000|2|124|24|C|C");
       heartbeat = millis();
+      if (s.list.open) {
+        ok = sendDisplay(pulse ? "TX|5|194|48|CONNECT *|0x07E0|0x0000|2|124|24|C|C"
+                               : "TX|5|194|48|CONNECT -|0x07E0|0x0000|2|124|24|C|C");
+      } else {
+        ok = sendDisplay(String("TX|5|273|300|CONNECT ") + (pulse ? "* " : "- ") +
+                         IPAddress(peer.ip).toString() + "|0x07E0|0x0000|1|188|15|R|C");
+        if (ok && s.diagnostics) ok = drawStats(s);
+      }
     }
     if (!ok) {
       disconnectPanel();
@@ -359,6 +417,7 @@ void displayCommand(const String &cmd) {
   if (cmd == "display stations") { listRequest = 1; return; }
   if (cmd == "display files") { listRequest = 2; return; }
   if (cmd == "display back") { listRequest = 3; return; }
+  if (cmd == "display stats") { listRequest = 4; return; }
   IPAddress addr;
   String port = cmd.substring(13);
   if (cmd == "display on" || cmd == "display off") prefs.putBool("on",cmd == "display on");
@@ -370,7 +429,7 @@ void displayCommand(const String &cmd) {
   else if (cmd.startsWith("display port ") && port.toInt()>0 && port.toInt()<=65535 && String(port.toInt())==port)
     prefs.putUShort("port",port.toInt());
   else if (cmd != "display" && cmd != "display status" && cmd != "display reload") {
-    Serial.println("display status|on|off|reload|auto|ip <IPv4>|port <1..65535>");
+    Serial.println("display status|on|off|reload|auto|ip <IPv4>|port <1..65535>|stats|back");
     return;
   }
   Config cfg = settings();
@@ -392,13 +451,20 @@ void serviceSmartDisplay() {
   if (millis()-last < 100) return;
   last = millis();
   int request = listRequest.exchange(0);
-  if (request == 3) page = {};
+  static bool diagnostics = false;
+  if (request) diagnostics = request == 4;
+  if (request >= 3) page = {};
   else if (request) openList(request == 2);
   for (int i=0; i<4 && online; ++i) {
     TimedInput input;
     if (!xQueueReceive(inputs[i],&input,0) || millis()-input.at > 400) continue;
     const Input &e = input.event;
+    if (diagnostics) {
+      if (e.id == 37) diagnostics = false;
+      break;
+    }
     if (page.open) { handleList(e.id); break; }
+    if (e.id == 43) { diagnostics = true; break; }
     if (e.id == 14) { openList(sdFilePlayback); break; }
     if (e.id >= 30) continue;
     char cmd[24];
@@ -411,6 +477,12 @@ void serviceSmartDisplay() {
     processCommand(cmd);
   }
   State s{};
+  s.diagnostics = diagnostics;
+  if (diagnostics) {
+    s.buffer = bufferStats();
+    s.stalls = streamStallCount();
+    s.kbps = currentBitrateKbps;
+  }
   s.list = page;
   s.selected = sdFilePlayback ? currentSDTrackIndex : isDirectStation ? 0 : currentStation+1;
   s.sd = sdFilePlayback;

@@ -3,6 +3,18 @@
 #include "VS1053.h"
 #include <mbedtls/base64.h>
 
+namespace {
+constexpr uint32_t STREAM_IDLE_MS = 4000;
+uint32_t lastStreamReadAt = 0;
+uint32_t streamStalls = 0;
+}
+
+uint32_t streamStallCount() { return streamStalls; }
+
+void printStreamHealth() {
+  const uint32_t idle = isPlaying && !sdFilePlayback ? millis() - lastStreamReadAt : 0;
+  Serial.printf("stream_idle_ms=%u stream_stalls=%u\r\n", unsigned(idle), unsigned(streamStalls));
+}
 
 Station &activeStation() {
   return isDirectStation ? directStation : stations[currentStation];
@@ -592,9 +604,10 @@ bool connectStream() {
   bytesPlayed = 0;
   nextSDProgressAt = millis() + 3000;
   primeStreamBuffer();
+  lastStreamReadAt = millis();
   isPlaying = true;
-  playbackPaused = false;
-  displayCurrentStation("PLAYING");
+  playbackPaused = radioMuted;
+  displayCurrentStation(radioMuted ? "MUTED" : "PLAYING");
   Serial.printf("Stream started%s\r\n", icyMetaInterval ? " with metadata" : "");
   if (currentBitrateKbps > 0) Serial.printf("bitrate=%u kbps\r\n", currentBitrateKbps);
   Serial.printf("station_changed=%s\r\n", activeStation().name);
@@ -681,21 +694,28 @@ void readStreamToBuffer() {
 
   if (!isPlaying) return;
 
-  if (!radioClient->connected() && radioClient->available() == 0) {
-    Serial.println("Stream disconnected; retrying in 2 seconds");
-    isPlaying = false;
-    nextReconnectAt = millis() + 2000;
-    return;
-  }
-
   // Return to loop() between chunks even when the stream never runs dry.
-  if (isPlaying && radioClient->available() > 0) {
+  int count = 0;
+  if (radioClient->available() > 0) {
     serviceTCPCommands();
     if (!isPlaying || sdFilePlayback) return;
-    const int count = radioClient->read(networkBuffer, sizeof(networkBuffer));
-    if (count <= 0) return;
-    bytesReceived += count;
+    count = radioClient->read(networkBuffer, sizeof(networkBuffer));
+  }
+  if (count <= 0) {
+    // A half-open TCP socket can stay connected indefinitely. Drain audio first.
+    if (!playbackRequested || xStreamBufferBytesAvailable(audioBuffer)) return;
+    const bool connected = radioClient->connected();
+    if (connected && millis() - lastStreamReadAt < STREAM_IDLE_MS) return;
+    if (connected) ++streamStalls;
+    Serial.printf("Stream %s; reconnecting\r\n", connected ? "stalled" : "disconnected");
+    isPlaying = false;
+    nextReconnectAt = millis() + (!connected && !bytesReceived ? 2000U : 0U);
+    return;
+  }
+  lastStreamReadAt = millis();
+  bytesReceived += count;
 
+  {
     size_t offset = 0;
     while (isPlaying && offset < static_cast<size_t>(count)) {
       serviceTCPCommands();

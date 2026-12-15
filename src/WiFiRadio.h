@@ -27,6 +27,8 @@ bool connectWiFi();
 bool parseStreamUrl(const char *url, char *host, size_t hostSize, uint16_t &port,
                     char *path, size_t pathSize, bool &useHttps);
 bool connectStream();
+void printStreamHealth();
+uint32_t streamStallCount();
 bool startRadioPlayback();
 bool startAdjacentRadioStation(int8_t direction);
 void stopPlayback();
