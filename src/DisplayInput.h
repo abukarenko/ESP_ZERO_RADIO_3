@@ -10,7 +10,7 @@ inline bool parse(const char *line, Input &out) {
   // The display appends touch coordinates after the action or slider value.
   if (!strncmp(line, "EV|BT|", 6) &&
       ((line[6] == '1' && line[7] >= '0' && line[7] <= '4') ||
-       (line[6] == '3' && line[7] >= '0' && line[7] <= '7') ||
+       (line[6] == '3' && line[7] >= '0' && line[7] <= '9') ||
        (line[6] == '4' && line[7] == '3')) &&
       !strncmp(line + 8, "|CLICK", 6) && (!line[14] || line[14] == '|')) {
     out = {(line[6]-'0')*10 + line[7]-'0', 0};

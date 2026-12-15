@@ -24,9 +24,10 @@ struct Page {
   char labels[rows][38];
 };
 Page page{};
-std::atomic<int> listRequest(0);
+enum class View { Player, Settings, Stats };
+std::atomic<int> viewRequest(0);
 struct State {
-  bool diagnostics;
+  View view;
   BufferStats buffer;
   uint32_t stalls;
   uint16_t kbps;
@@ -116,7 +117,7 @@ void serviceArt(const State &s, bool refresh) {
     sendDisplay("FP",String("OK|FP|")+path+"|"+String(offset)+"|"+String(art->size));
     art.reset();
   }
-  if (!s.sd || s.list.open || s.diagnostics) return;
+  if (!s.sd || s.list.open || s.view != View::Player) return;
   if (refresh) {
     if (*cached && !strcmp(cached,s.path) && sendDisplay(show)) return;
     cached[0] = 0;
@@ -171,6 +172,20 @@ bool drawList(const State &s) {
   return true;
 }
 
+bool drawSettings() {
+  const char *scene[] = {
+    "TX|6|180|10|SETTINGS|0x4D7F|0x0000|2|180|26|C|C",
+    "BT|39|370|6|98|40|BACK|0x1947|0x4D7F|0xFFFF|2|2|C|C",
+    "TX|7|12|57|BRIGHTNESS|0xFFFF|0x0000|2|320|24|L|C",
+    "TX|8|12|134|BACKLIGHT TIMER|0xFFFF|0x0000|2|456|24|L|C",
+    "BT|38|12|234|456|48|DIAGNOSTICS|0x036C|0x07E0|0xFFFF|2|2|C|C"
+  };
+  for (auto cmd : scene) if (!sendDisplay(cmd)) return false;
+  // Older display firmware can still navigate to diagnostics.
+  return sendDisplay("BLUI") ||
+         sendDisplay("TX|9|12|164|UPDATE SMART DISPLAY|0xFFE0|0x0000|2|456|44|C|C");
+}
+
 bool drawStats(const State &s) {
   static unsigned column, previous;
   if (!ready) {
@@ -218,7 +233,8 @@ bool draw(const State &s, const State &old) {
         !sendDisplay(s.list.open ? "TX|1|12|8|ESP ZERO RADIO 3|0xFFFF|0x0000|2|300|34|L|C" :
                                    "TX|1|12|10|ESP ZERO RADIO 3|0xFFFF|0x0000|100|155|26|L|C")) return false;
     if (s.list.open) return drawList(s);
-    if (s.diagnostics) return true;
+    if (s.view == View::Settings) return drawSettings();
+    if (s.view == View::Stats) return true;
     const char *scene[] = {
       "BT|14|317|8|72|36|LIST|0x036C|0x07E0|0xFFFF|2|2|C|C",
       "BR|43|371|60|50|49|SET|0x0000|0x0000|0x0000|8|1|2|C|C",
@@ -232,7 +248,7 @@ bool draw(const State &s, const State &old) {
     if (!sendDisplay("JPG|44|371|60|/images/gear1.jpg|1/1|0|0|50|49") &&
         !sendDisplay("BR|43|371|60|50|49|SET|0x1947|0x4D7F|0xFFFF|8|1|2|C|C")) return false;
   }
-  if (s.diagnostics) return true;
+  if (s.view != View::Player) return true;
   if (s.list.open) return s.selected == old.selected && s.sd == old.sd ? true : drawList(s);
   if (!ready || s.paused != old.paused || s.playing != old.playing || s.sd != old.sd) {
     String status = s.sd ? "SD  " : "RADIO  ";
@@ -296,7 +312,7 @@ void displayTask(void *) {
       cfg.ip = peer.ip;
     }
     receive(nullptr);
-    if (s.diagnostics != old.diagnostics || s.list.open != old.list.open || s.list.number != old.list.number ||
+    if (s.view != old.view || s.list.open != old.list.open || s.list.number != old.list.number ||
         s.list.sd != old.list.sd || s.sd != old.sd) {
       ready = false;
       for (auto q : inputs) xQueueReset(q);
@@ -311,7 +327,7 @@ void displayTask(void *) {
       } else {
         ok = sendDisplay(String("TX|5|273|300|CONNECT ") + (pulse ? "* " : "- ") +
                          IPAddress(peer.ip).toString() + "|0x07E0|0x0000|1|188|15|R|C");
-        if (ok && s.diagnostics) ok = drawStats(s);
+        if (ok && s.view == View::Stats) ok = drawStats(s);
       }
     }
     if (!ok) {
@@ -414,10 +430,11 @@ void startSmartDisplay() {
 
 void displayCommand(const String &cmd) {
   if (!configs) { Serial.println("Display unavailable"); return; }
-  if (cmd == "display stations") { listRequest = 1; return; }
-  if (cmd == "display files") { listRequest = 2; return; }
-  if (cmd == "display back") { listRequest = 3; return; }
-  if (cmd == "display stats") { listRequest = 4; return; }
+  if (cmd == "display stations") { viewRequest = 1; return; }
+  if (cmd == "display files") { viewRequest = 2; return; }
+  if (cmd == "display back") { viewRequest = 3; return; }
+  if (cmd == "display stats") { viewRequest = 4; return; }
+  if (cmd == "display settings") { viewRequest = 5; return; }
   IPAddress addr;
   String port = cmd.substring(13);
   if (cmd == "display on" || cmd == "display off") prefs.putBool("on",cmd == "display on");
@@ -429,7 +446,7 @@ void displayCommand(const String &cmd) {
   else if (cmd.startsWith("display port ") && port.toInt()>0 && port.toInt()<=65535 && String(port.toInt())==port)
     prefs.putUShort("port",port.toInt());
   else if (cmd != "display" && cmd != "display status" && cmd != "display reload") {
-    Serial.println("display status|on|off|reload|auto|ip <IPv4>|port <1..65535>|stats|back");
+    Serial.println("display status|on|off|reload|auto|ip <IPv4>|port <1..65535>|settings|stats|back");
     return;
   }
   Config cfg = settings();
@@ -450,21 +467,26 @@ void serviceSmartDisplay() {
   static uint32_t last;
   if (millis()-last < 100) return;
   last = millis();
-  int request = listRequest.exchange(0);
-  static bool diagnostics = false;
-  if (request) diagnostics = request == 4;
+  int request = viewRequest.exchange(0);
+  static View view = View::Player;
+  if (request) view = request == 4 ? View::Stats : request == 5 ? View::Settings : View::Player;
   if (request >= 3) page = {};
   else if (request) openList(request == 2);
   for (int i=0; i<4 && online; ++i) {
     TimedInput input;
     if (!xQueueReceive(inputs[i],&input,0) || millis()-input.at > 400) continue;
     const Input &e = input.event;
-    if (diagnostics) {
-      if (e.id == 37) diagnostics = false;
+    if (view == View::Stats) {
+      if (e.id == 37) view = View::Settings;
+      break;
+    }
+    if (view == View::Settings) {
+      if (e.id == 38) view = View::Stats;
+      if (e.id == 39) view = View::Player;
       break;
     }
     if (page.open) { handleList(e.id); break; }
-    if (e.id == 43) { diagnostics = true; break; }
+    if (e.id == 43) { view = View::Settings; break; }
     if (e.id == 14) { openList(sdFilePlayback); break; }
     if (e.id >= 30) continue;
     char cmd[24];
@@ -477,8 +499,8 @@ void serviceSmartDisplay() {
     processCommand(cmd);
   }
   State s{};
-  s.diagnostics = diagnostics;
-  if (diagnostics) {
+  s.view = view;
+  if (view == View::Stats) {
     s.buffer = bufferStats();
     s.stalls = streamStallCount();
     s.kbps = currentBitrateKbps;
