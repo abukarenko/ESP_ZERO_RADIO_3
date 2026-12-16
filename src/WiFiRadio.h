@@ -7,6 +7,7 @@ void setDefaultStation();
 bool saveStations();
 bool loadStations();
 void loadRadioState();
+void serviceAudioSave();
 void saveCurrentStation();
 String utf8ascii(const char *text);
 String displaySafeText(const char *text);

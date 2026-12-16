@@ -174,27 +174,56 @@ bool drawList(const State &s) {
   return true;
 }
 
-bool drawSettings() {
+bool drawSettings(const State &s, const State &old) {
   const char *scene[] = {
-    "TX|6|180|10|SETTINGS|0x4D7F|0x0000|2|180|26|C|C",
+    "TX|6|12|300|SETTINGS|0x4D7F|0x0000|1|150|15|L|C",
+    "BT|38|180|6|176|40|DIAGNOSTICS|0x036C|0x07E0|0xFFFF|2|2|C|C",
     "BT|39|370|6|98|40|BACK|0x1947|0x4D7F|0xFFFF|2|2|C|C",
     "TX|7|12|57|BRIGHTNESS|0xFFFF|0x0000|2|320|24|L|C",
     "TX|8|12|134|BACKLIGHT TIMER|0xFFFF|0x0000|2|456|24|L|C",
-    "BT|38|12|234|456|48|DIAGNOSTICS|0x036C|0x07E0|0xFFFF|2|2|C|C"
+    "TX|41|10|222|BASS|0xBDF7|0x0000|2|84|28|L|C",
+    "TX|42|10|262|TREBLE|0xBDF7|0x0000|2|84|28|L|C"
   };
-  for (auto cmd : scene) if (!sendDisplay(cmd)) return false;
-  // Older display firmware can still navigate to diagnostics.
-  return sendDisplay("BLUI") ||
-         sendDisplay("TX|9|12|164|UPDATE SMART DISPLAY|0xFFE0|0x0000|2|456|44|C|C");
+  if (!ready) {
+    for (auto cmd : scene) if (!sendDisplay(cmd)) return false;
+    if (!sendDisplay("BLUI") &&
+        !sendDisplay("TX|9|12|164|UPDATE SMART DISPLAY|0xFFE0|0x0000|2|456|44|C|C")) return false;
+  }
+  for (int i=1; i<=2; ++i) {
+    if (ready && s.levels[i] == old.levels[i]) continue;
+    if (!sendDisplay("TR|" + String(20+i) + "|100|" + String(i == 1 ? 222 : 262) +
+                     "|368|28|" + String(s.levels[i]) + "|100|0x2104|0xFFFF|0x07E0")) return false;
+  }
+  return true;
 }
 
-bool drawStats(const State &s) {
+// Both screens sweep once a minute, updating only the last two columns.
+bool drawBufferGraph(const State &s, unsigned percent) {
   static unsigned column, previous;
+  if (!ready) column = 0;
+  const bool full = s.view == View::Stats;
+  const unsigned left = full ? 48 : 12;
+  const unsigned width = full ? 420 : s.sd ? 346 : 456;
+  auto bar = [=](unsigned index, unsigned level, bool current) {
+    const unsigned offset = index * width / 60;
+    const unsigned w = (index+1) * width / 60 - offset;
+    const char *color = level < 10 ? "0xF800" : level < 25 ? "0xFFE0" : "0x07E0";
+    return sendDisplay("VP|" + String(100+index) + "|" + String(left+offset) +
+                       (full ? "|90|" : "|240|") + String(w) + (full ? "|128|" : "|52|") +
+                       level + "|" + color + "|0x1082|" + (current ? "0xFFFF" : "0x1082"));
+  };
+  if (ready && !bar((column+59)%60,previous,false)) return false;
+  if (!bar(column,percent,true)) return false;
+  previous = percent;
+  column = (column+1)%60;
+  return true;
+}
+
+bool drawStats(const State &s, unsigned percent) {
   static uint16_t lastSelected;
   static uint32_t lastResets;
   static const char *lastReason;
   if (!ready) {
-    column = 0;
     const char *labels[] = {
       "BT|37|370|6|98|40|BACK|0x1947|0x4D7F|0xFFFF|2|2|C|C",
       "TX|6|180|10|DIAGNOSTICS|0x4D7F|0x0000|2|180|26|C|C",
@@ -206,7 +235,6 @@ bool drawStats(const State &s) {
     for (auto cmd : labels) if (!sendDisplay(cmd)) return false;
   }
   const auto &b = s.buffer;
-  unsigned percent = (b.used*100U + b.capacity/2) / b.capacity;
   String fill = String("BUFFER ") + percent + "%   " + (b.used/1024) + "/" + (b.capacity/1024) + " KiB";
   if (!sendDisplay("TX|16|12|52|" + fill + "|0x07E0|0x0000|2|330|28|L|C")) return false;
   if (!ready || s.selected != lastSelected) {
@@ -215,17 +243,6 @@ bool drawStats(const State &s) {
     if (!sendDisplay("TX|19|344|52|" + source + "|0x4D7F|0x0000|2|124|28|R|C")) return false;
     lastSelected = s.selected;
   }
-
-  // Sweep once a minute. Only the current and previous bars change.
-  auto bar = [](unsigned index, unsigned level, bool current) {
-    const char *color = level < 10 ? "0xF800" : level < 25 ? "0xFFE0" : "0x07E0";
-    return sendDisplay("VP|" + String(100+index) + "|" + String(48+7*index) +
-                       "|90|7|128|" + level + "|" + color + "|0x1082|" + (current ? "0xFFFF" : "0x1082"));
-  };
-  if (ready && !bar((column+59)%60,previous,false)) return false;
-  if (!bar(column,percent,true)) return false;
-  previous = percent;
-  column = (column+1)%60;
 
   String rate = s.kbps ? String(s.kbps) : String("--");
   String seconds = s.kbps ? String(b.used*0.008f/s.kbps,1) : String("--");
@@ -253,21 +270,20 @@ bool draw(const State &s, const State &old) {
         !sendDisplay(s.list.open ? "TX|1|12|8|ESP ZERO RADIO 3|0xFFFF|0x0000|2|300|34|L|C" :
                                    "TX|1|12|10|ESP ZERO RADIO 3|0xFFFF|0x0000|100|155|26|L|C")) return false;
     if (s.list.open) return drawList(s);
-    if (s.view == View::Settings) return drawSettings();
+    if (s.view == View::Settings) return drawSettings(s,old);
     if (s.view == View::Stats) return true;
     const char *scene[] = {
       "BT|14|317|8|72|36|LIST|0x036C|0x07E0|0xFFFF|2|2|C|C",
       "BR|43|417|67|50|49|SET|0x0000|0x0000|0x0000|8|1|2|C|C",
       "BT|10|12|144|130|48|<<|0x1947|0x4D7F|0xFFFF|2|2|C|C",
       "BT|12|338|144|130|48|>>|0x1947|0x4D7F|0xFFFF|2|2|C|C",
-      "TX|40|10|208|VOLUME|0xBDF7|0x0000|2|84|24|L|C",
-      "TX|41|10|238|BASS|0xBDF7|0x0000|2|84|24|L|C",
-      "TX|42|10|268|TREBLE|0xBDF7|0x0000|2|84|24|L|C"
+      "TX|40|10|208|VOLUME|0xBDF7|0x0000|2|84|24|L|C"
     };
     for (auto cmd : scene) if (!sendDisplay(cmd)) return false;
     if (!sendDisplay("JPG|44|417|67|/images/gear1.jpg|1/1|0|0|50|49") &&
         !sendDisplay("BR|43|417|67|50|49|SET|0x1947|0x4D7F|0xFFFF|8|1|2|C|C")) return false;
   }
+  if (s.view == View::Settings) return drawSettings(s,old);
   if (s.view != View::Player) return true;
   if (s.list.open) return s.selected == old.selected && s.sd == old.sd ? true : drawList(s);
   if (!ready || s.paused != old.paused || s.playing != old.playing || s.sd != old.sd) {
@@ -295,12 +311,9 @@ bool draw(const State &s, const State &old) {
   }
   if ((!ready || strcmp(s.title,old.title)) &&
       !sendDisplay(String("TX|4|14|127|") + s.title + "|0xFFFF|0x0000|2|355|16|L|C")) return false;
-  for (int i=0; i<3; ++i) {
-    if (ready && s.levels[i] == old.levels[i]) continue;
-    if (!sendDisplay("TR|" + String(20+i) + "|100|" + String(208+i*30) +
-                     (s.sd ? "|258|24|" : "|368|24|") + String(s.levels[i]) + "|100|0x2104|0xFFFF|0x07E0")) return false;
-  }
-  return true;
+  if (ready && s.levels[0] == old.levels[0]) return true;
+  return sendDisplay(String("TR|20|100|208|") + (s.sd ? "258" : "368") +
+                     "|24|" + String(s.levels[0]) + "|100|0x2104|0xFFFF|0x07E0");
 }
 
 bool connectPanel(const Config &cfg) {
@@ -359,7 +372,12 @@ void displayTask(void *) {
       } else {
         ok = sendDisplay(String("TX|5|273|300|CONNECT ") + (pulse ? "* " : "- ") +
                          IPAddress(peer.ip).toString() + "|0x07E0|0x0000|1|188|15|R|C");
-        if (ok && s.view == View::Stats) ok = drawStats(s);
+        if (ok && s.view != View::Settings) {
+          const auto &b = s.buffer;
+          unsigned percent = (b.used*100U + b.capacity/2) / b.capacity;
+          ok = drawBufferGraph(s,percent);
+          if (ok && s.view == View::Stats) ok = drawStats(s,percent);
+        }
       }
     }
     if (!ok) {
@@ -511,12 +529,13 @@ void serviceSmartDisplay() {
       if (e.id == 37) view = View::Player;
       break;
     }
-    if (view == View::Settings) {
+    if (view == View::Settings && !i) {
       if (e.id == 38) view = View::Stats;
       if (e.id == 39) view = View::Player;
       break;
     }
     if (page.open) { handleList(e.id); break; }
+    if (i && (view == View::Settings ? i == 1 : i != 1)) continue;
     if (e.id == 43) { view = View::Settings; break; }
     if (e.id == 14) { openList(sdFilePlayback); break; }
     if (e.id >= 30) continue;
@@ -536,7 +555,7 @@ void publishSmartDisplay() {
   if (!configs) return;
   State s{};
   s.view = view;
-  if (view == View::Stats || (!page.open && !sdFilePlayback)) s.buffer = bufferStats();
+  if (!page.open && view != View::Settings) s.buffer = bufferStats();
   s.stream = streamStatus(s.buffer.buffering);
   if (view == View::Stats) {
     s.stalls = streamStallCount();
@@ -548,7 +567,7 @@ void publishSmartDisplay() {
   if (s.sd) strlcpy(s.path,sdAudioFileName,sizeof(s.path));
   s.playing = isPlaying;
   s.paused = playbackPaused || radioMuted;
-  s.levels[0] = volumeLevel;
+  s.levels[0] = radioMuted ? volumeBeforeRadioMute : volumeLevel;
   s.levels[1] = bassLevel;
   s.levels[2] = trebleLevel;
   size_t prefix = 0;

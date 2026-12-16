@@ -97,8 +97,43 @@ bool loadStations() {
   return true;
 }
 
+namespace {
+constexpr uint32_t AUDIO_SAVE_DELAY_MS = 3000;
+uint32_t savedLevels, pendingLevels, levelsChangedAt;
+
+// One NVS key keeps the three controls together. Radio pause uses a temporary volume.
+uint32_t audioLevels() {
+  return uint32_t(radioMuted ? volumeBeforeRadioMute : volumeLevel) |
+         (uint32_t(bassLevel) << 8) | (uint32_t(trebleLevel) << 16);
+}
+}
+
+void serviceAudioSave() {
+  const uint32_t levels = audioLevels();
+  if (levels != pendingLevels) {
+    pendingLevels = levels;
+    levelsChangedAt = millis();
+    return;
+  }
+  if (levels == savedLevels || millis() - levelsChangedAt < AUDIO_SAVE_DELAY_MS) return;
+  if (radioPrefs.putUInt("audio", levels) == sizeof(levels)) {
+    savedLevels = levels;
+    Serial.println("audio_settings=saved");
+  } else {
+    levelsChangedAt = millis();
+    Serial.println("audio_settings=save_failed");
+  }
+}
+
 void loadRadioState() {
   radioPrefs.begin("radio", false);
+  const uint32_t levels = radioPrefs.getUInt("audio", audioLevels());
+  if ((levels & 255) <= 100 && ((levels >> 8) & 255) <= 100 && (levels >> 16) <= 100) {
+    volumeLevel = levels & 255;
+    bassLevel = (levels >> 8) & 255;
+    trebleLevel = levels >> 16;
+  }
+  savedLevels = pendingLevels = audioLevels();
   uint8_t restoredStation = radioPrefs.getUChar("station", 0);
 
   if (restoredStation >= STATION_COUNT || !stations[restoredStation].url[0]) {

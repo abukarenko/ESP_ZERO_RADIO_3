@@ -172,6 +172,7 @@ void loop() {
   serviceOTA();
   serviceTCPCommands();
   serviceSmartDisplay();
+  serviceAudioSave();
   serviceDisplayBanner();
 
   if (sdFilePlayback) {

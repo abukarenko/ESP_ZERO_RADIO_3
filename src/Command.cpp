@@ -309,8 +309,9 @@ void processCommand(char *line) {
     return;
   }
 
-  if (setLevelCommand(command, "volume", volumeLevel) ||
-      setLevelCommand(command, "vol", volumeLevel) ||
+  uint8_t &userVolume = radioMuted ? volumeBeforeRadioMute : volumeLevel;
+  if (setLevelCommand(command, "volume", userVolume) ||
+      setLevelCommand(command, "vol", userVolume) ||
       setLevelCommand(command, "bass", bassLevel) ||
       setLevelCommand(command, "treble", trebleLevel) ||
       setLevelCommand(command, "trebl", trebleLevel)) return;
