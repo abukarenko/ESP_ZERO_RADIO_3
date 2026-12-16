@@ -190,6 +190,9 @@ bool drawSettings() {
 
 bool drawStats(const State &s) {
   static unsigned column, previous;
+  static uint16_t lastSelected;
+  static uint32_t lastResets;
+  static const char *lastReason;
   if (!ready) {
     column = 0;
     const char *labels[] = {
@@ -205,7 +208,13 @@ bool drawStats(const State &s) {
   const auto &b = s.buffer;
   unsigned percent = (b.used*100U + b.capacity/2) / b.capacity;
   String fill = String("BUFFER ") + percent + "%   " + (b.used/1024) + "/" + (b.capacity/1024) + " KiB";
-  if (!sendDisplay("TX|16|12|52|" + fill + "|0x07E0|0x0000|2|456|28|L|C")) return false;
+  if (!sendDisplay("TX|16|12|52|" + fill + "|0x07E0|0x0000|2|330|28|L|C")) return false;
+  if (!ready || s.selected != lastSelected) {
+    String source = s.sd ? String("TRACK ") + s.selected :
+                    s.selected ? String("SLOT ") + s.selected : String("DIRECT");
+    if (!sendDisplay("TX|19|344|52|" + source + "|0x4D7F|0x0000|2|124|28|R|C")) return false;
+    lastSelected = s.selected;
+  }
 
   // Sweep once a minute. Only the current and previous bars change.
   auto bar = [](unsigned index, unsigned level, bool current) {
@@ -224,8 +233,17 @@ bool drawStats(const State &s) {
   String counts = String("UNDERRUNS ") + (s.sd ? String("--") : String(b.underruns)) + "    STALLS " + s.stalls;
   const char *status = s.paused ? "PAUSED" : !s.playing ? "STOPPED" :
                        s.sd ? "SD PLAYING" : b.buffering ? "BUFFERING" : "RADIO PLAYING";
-  return sendDisplay("TX|17|12|238|" + metrics + "|0xFFFF|0x0000|2|456|26|L|C") &&
-         sendDisplay("TX|18|12|268|" + counts + "|0xFFE0|0x0000|2|456|26|L|C") &&
+  if (!ready || lastResets != b.decoderResets || lastReason != b.resetReason) {
+    String reason = b.decoderResets ? b.resetReason : "--";
+    reason.replace('_', ' ');
+    reason.toUpperCase();
+    String resets = String("DECODER RESETS ") + b.decoderResets + "   LAST: " + reason;
+    if (!sendDisplay("TX|23|12|276|" + resets + "|0x4D7F|0x0000|2|456|20|L|C")) return false;
+    lastResets = b.decoderResets;
+    lastReason = b.resetReason;
+  }
+  return sendDisplay("TX|17|12|234|" + metrics + "|0xFFFF|0x0000|2|456|20|L|C") &&
+         sendDisplay("TX|18|12|255|" + counts + "|0xFFE0|0x0000|2|456|20|L|C") &&
          sendDisplay(String("TX|2|10|300|") + status + "|0x07E0|0x0000|1|150|15|L|C");
 }
 
@@ -490,7 +508,7 @@ void serviceSmartDisplay() {
     if (!xQueueReceive(inputs[i],&input,0) || millis()-input.at > 400) continue;
     const Input &e = input.event;
     if (view == View::Stats) {
-      if (e.id == 37) view = View::Settings;
+      if (e.id == 37) view = View::Player;
       break;
     }
     if (view == View::Settings) {

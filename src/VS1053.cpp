@@ -46,7 +46,7 @@ bool requestDecoderReset() {
 
 BufferStats bufferStats() {
   return {uint32_t(xStreamBufferBytesAvailable(audioBuffer)), uint32_t(capacity),
-          underruns.load(), buffering.load()};
+          underruns.load(), buffering.load(), decoderResets.load(), resetReason.load()};
 }
 
 void printBufferStatus() {

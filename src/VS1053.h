@@ -9,6 +9,8 @@ bool requestDecoderReset();
 struct BufferStats {
   uint32_t used, capacity, underruns;
   bool buffering;
+  uint32_t decoderResets;
+  const char *resetReason; // Static reason literals, valid across task snapshots.
 };
 BufferStats bufferStats();
 
