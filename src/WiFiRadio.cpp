@@ -1,12 +1,22 @@
 ﻿#include "WiFiRadio.h"
 #include "Command.h"
 #include "VS1053.h"
+#include "SmartDisplay.h"
 #include <mbedtls/base64.h>
 
 namespace {
 constexpr uint32_t STREAM_IDLE_MS = 4000;
 uint32_t lastStreamReadAt = 0;
 uint32_t streamStalls = 0;
+bool streamFailed = false;
+}
+
+StreamStatus streamStatus(bool buffering) {
+  if (!playbackRequested || sdFilePlayback) return StreamStatus::Stopped;
+  if (streamFailed) return StreamStatus::Failed;
+  if (!isPlaying || !bytesReceived || buffering || millis() - lastStreamReadAt >= 2000)
+    return StreamStatus::Waiting;
+  return StreamStatus::Receiving;
 }
 
 uint32_t streamStallCount() { return streamStalls; }
@@ -525,7 +535,7 @@ bool parseStreamUrl(const char *url, char *host, size_t hostSize, uint16_t &port
   return true;
 }
 
-bool connectStream() {
+static bool openStream() {
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("Cannot play: WiFi is disconnected");
     displayStatus("WiFi ERROR", "Disconnected");
@@ -615,6 +625,15 @@ bool connectStream() {
   return true;
 }
 
+bool connectStream() {
+  // Socket setup may block the loop. Publish before it, retaining red on retries.
+  publishSmartDisplay();
+  const bool started = openStream();
+  streamFailed = !started;
+  publishSmartDisplay();
+  return started;
+}
+
 bool startRadioPlayback() {
   streamControlBusy = true;
   stopPlayback();
@@ -656,6 +675,7 @@ bool startAdjacentRadioStation(int8_t direction) {
 }
 
 void stopPlayback() {
+  streamFailed = false;
   if (radioMuted) {
     volumeLevel = volumeBeforeRadioMute;
     radioMuted = false;
@@ -708,6 +728,7 @@ void readStreamToBuffer() {
     if (connected && millis() - lastStreamReadAt < STREAM_IDLE_MS) return;
     if (connected) ++streamStalls;
     Serial.printf("Stream %s; reconnecting\r\n", connected ? "stalled" : "disconnected");
+    streamFailed = true;
     isPlaying = false;
     nextReconnectAt = millis() + (!connected && !bytesReceived ? 2000U : 0U);
     return;

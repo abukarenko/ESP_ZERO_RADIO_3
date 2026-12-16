@@ -5,6 +5,7 @@
 void initAudioBuffer();
 void primeStreamBuffer();
 void printBufferStatus();
+bool requestDecoderReset();
 struct BufferStats {
   uint32_t used, capacity, underruns;
   bool buffering;

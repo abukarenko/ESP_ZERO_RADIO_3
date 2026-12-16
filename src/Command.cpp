@@ -248,6 +248,10 @@ void processCommand(char *line) {
   }
   if (command == "help") { printHelp(); return; }
   if (command == "info") { printInfo(); return; }
+  if (command == "decoder reset") {
+    Serial.println(requestDecoderReset() ? "decoder=reset_requested" : "decoder=radio_inactive");
+    return;
+  }
   if (command == "meta") { printMeta(); return; }
   if (command == "sd") { printSDInfo(); return; }
   if (command == "set") { printFreeStationSlots(); return; }

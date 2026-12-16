@@ -1,6 +1,7 @@
 ﻿#include "VS1053.h"
 #include "WiFiRadio.h"
 #include "StreamReserve.h"
+#include "DecoderGuard.h"
 #include <atomic>
 
 namespace {
@@ -9,6 +10,9 @@ bool externalBuffer = false;
 std::atomic<bool> primeRequested(false);
 std::atomic<bool> buffering(false);
 std::atomic<uint32_t> underruns(0);
+std::atomic<bool> resetRequested(false);
+std::atomic<uint32_t> decoderResets(0);
+std::atomic<const char *> resetReason("none");
 }
 
 void initAudioBuffer() {
@@ -30,7 +34,14 @@ void initAudioBuffer() {
 }
 
 void primeStreamBuffer() {
+  resetRequested = false;
   primeRequested = true;
+}
+
+bool requestDecoderReset() {
+  if (!isPlaying || sdFilePlayback || streamControlBusy) return false;
+  resetRequested = true;
+  return true;
 }
 
 BufferStats bufferStats() {
@@ -39,6 +50,7 @@ BufferStats bufferStats() {
 }
 
 void printBufferStatus() {
+  Serial.printf("decoder_resets=%u decoder_reason=%s\r\n", unsigned(decoderResets.load()), resetReason.load());
   unsigned used = xStreamBufferBytesAvailable(audioBuffer);
   Serial.printf("buffer=%u/%u\r\n", used, unsigned(capacity));
   Serial.printf("buffer_memory=%s psram=%u\r\n", externalBuffer ? "PSRAM" : "RAM", ESP.getPsramSize());
@@ -62,23 +74,47 @@ void sendAudioToBuffer(const uint8_t *data, size_t length) {
 
 }
 
+// Only the audio task runs this: the network can keep filling the same buffer.
+static void recoverDecoder(DecoderGuard &guard, const char *reason) {
+  xSemaphoreTake(vs1053Mutex, portMAX_DELAY);
+  if (!isPlaying || sdFilePlayback || streamControlBusy || primeRequested.load()) {
+    xSemaphoreGive(vs1053Mutex);
+    return;
+  }
+  musicPlayer.reset();
+  xSemaphoreGive(vs1053Mutex);
+  applyAudioSettings();
+  guard.recovered(millis());
+  guard.start(millis(), bytesPlayed);
+  resetReason = reason;
+  ++decoderResets;
+}
+
 void vs1053Task(void *) {
   uint8_t chunk[VS1053_CHUNK_SIZE];
   StreamReserve reserve;
+  DecoderGuard guard;
   while (true) {
     if (!isPlaying) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
     if (primeRequested.exchange(false)) {
       reserve = {};
+      guard.suspect = false;
       underruns = 0;
     }
     if (!sdFilePlayback) {
-      if (!reserve.canPlay(xStreamBufferBytesAvailable(audioBuffer),capacity,currentBitrateKbps,millis())) {
+      if (resetRequested.exchange(false)) recoverDecoder(guard, "manual");
+      const uint32_t now = millis();
+      const bool feeding = !reserve.waiting;
+      if (!reserve.canPlay(xStreamBufferBytesAvailable(audioBuffer),capacity,currentBitrateKbps,now)) {
         buffering = true;
         underruns = reserve.underruns;
+        if (feeding && guard.drained(now, bytesPlayed, currentBitrateKbps))
+          recoverDecoder(guard, "fast_drain");
         vTaskDelay(pdMS_TO_TICKS(5));
         continue;
       }
       if (reserve.timed) {
+        guard.start(now, bytesPlayed);
         buffering = false;
         reserve.timed = false;
       }
@@ -86,16 +122,26 @@ void vs1053Task(void *) {
     const size_t count = xStreamBufferReceive(audioBuffer, chunk, sizeof(chunk), 0);
     if (count == 0) { vTaskDelay(1); continue; }
     bool played = false;
-    while (!played) {
-      while (!musicPlayer.readyForData()) vTaskDelay(1);
+    const uint32_t waitingSince = millis();
+    while (!played && isPlaying && !primeRequested.load()) {
+      if (!musicPlayer.readyForData()) {
+        if (!sdFilePlayback && !streamControlBusy) {
+          const uint32_t now = millis();
+          if (resetRequested.exchange(false)) recoverDecoder(guard, "manual");
+          else if (now - waitingSince >= 3000 && guard.allowed(now))
+            recoverDecoder(guard, "dreq_timeout");
+        }
+        vTaskDelay(1);
+        continue;
+      }
       xSemaphoreTake(vs1053Mutex, portMAX_DELAY);
-      if (musicPlayer.readyForData()) {
+      if (isPlaying && !primeRequested.load() && musicPlayer.readyForData()) {
         musicPlayer.playData(chunk, count);
         played = true;
       }
       xSemaphoreGive(vs1053Mutex);
     }
-    bytesPlayed += count;
+    if (played) bytesPlayed += count;
   }
 }
 

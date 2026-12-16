@@ -258,6 +258,7 @@ inline void printHelp() {
   Serial.println("  display stations|files|settings|stats|back");
   Serial.println("  help                         show this command list");
   Serial.println("  info                         show player, buffer and WiFi status");
+  Serial.println("  decoder reset                hardware reset VS1053 during radio playback");
   Serial.println("  meta                         show current stream title");
   Serial.println("  sd                           show microSD status and MP3 files");
   Serial.println("  mp3 <file.mp3|.mid>          play an SD audio file by name or path");

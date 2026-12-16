@@ -5,8 +5,8 @@
 int main() {
   displayInput::Input event{};
   displayInput::Filter filter;
-  for (int id = 10; id <= 37; ++id) {
-    if (id > 14 && id < 30) continue;
+  for (int id = 10; id <= 43; ++id) {
+    if ((id > 14 && id < 30) || (id > 39 && id < 43)) continue;
     char line[64];
     snprintf(line,sizeof(line),"EV|BT|%d|CLICK|120|160",id);
     assert(filter.accept(line,100,event) && event.id == id);
@@ -21,7 +21,7 @@ int main() {
     }
   }
   const char *invalid[] = {
-    "", "EV|BT|1", "EV|BT|10|DOWN", "EV|BT|10|CLICKED", "EV|BT|15|CLICK", "EV|BT|38|CLICK",
+    "", "EV|BT|1", "EV|BT|10|DOWN", "EV|BT|10|CLICKED", "EV|BT|15|CLICK", "EV|BT|40|CLICK",
     "EV|TR|20|CHANGE|", "EV|TR|20|CHANGE|-1", "EV|TR|20|CHANGE|101",
     "EV|TR|20|CHANGE|5x", "EV|TR|23|CHANGE|1", "restart"
   };

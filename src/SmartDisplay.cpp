@@ -25,9 +25,11 @@ struct Page {
 };
 Page page{};
 enum class View { Player, Settings, Stats };
+View view = View::Player;
 std::atomic<int> viewRequest(0);
 struct State {
   View view;
+  StreamStatus stream;
   BufferStats buffer;
   uint32_t stalls;
   uint16_t kbps;
@@ -237,7 +239,7 @@ bool draw(const State &s, const State &old) {
     if (s.view == View::Stats) return true;
     const char *scene[] = {
       "BT|14|317|8|72|36|LIST|0x036C|0x07E0|0xFFFF|2|2|C|C",
-      "BR|43|371|60|50|49|SET|0x0000|0x0000|0x0000|8|1|2|C|C",
+      "BR|43|417|67|50|49|SET|0x0000|0x0000|0x0000|8|1|2|C|C",
       "BT|10|12|144|130|48|<<|0x1947|0x4D7F|0xFFFF|2|2|C|C",
       "BT|12|338|144|130|48|>>|0x1947|0x4D7F|0xFFFF|2|2|C|C",
       "TX|40|10|208|VOLUME|0xBDF7|0x0000|2|84|24|L|C",
@@ -245,8 +247,8 @@ bool draw(const State &s, const State &old) {
       "TX|42|10|268|TREBLE|0xBDF7|0x0000|2|84|24|L|C"
     };
     for (auto cmd : scene) if (!sendDisplay(cmd)) return false;
-    if (!sendDisplay("JPG|44|371|60|/images/gear1.jpg|1/1|0|0|50|49") &&
-        !sendDisplay("BR|43|371|60|50|49|SET|0x1947|0x4D7F|0xFFFF|8|1|2|C|C")) return false;
+    if (!sendDisplay("JPG|44|417|67|/images/gear1.jpg|1/1|0|0|50|49") &&
+        !sendDisplay("BR|43|417|67|50|49|SET|0x1947|0x4D7F|0xFFFF|8|1|2|C|C")) return false;
   }
   if (s.view != View::Player) return true;
   if (s.list.open) return s.selected == old.selected && s.sd == old.sd ? true : drawList(s);
@@ -259,10 +261,22 @@ bool draw(const State &s, const State &old) {
         !sendDisplay(String("BT|11|156|144|168|48|") + (s.paused ? "RESUME" : "PAUSE") +
                      "|0x034C|0x07E0|0xFFFF|2|2|C|C")) return false;
   }
-  if ((!ready || strcmp(s.name,old.name)) &&
-      !sendDisplay(String("TX|3|12|110|") + s.name + "|0xFFE0|0x0000|2|456|16|L|C")) return false;
+  if (!s.sd && (!ready || s.stream != old.stream)) {
+    const char *colors = "0x8410|0x4208";
+    switch (s.stream) {
+      case StreamStatus::Failed: colors = "0xF800|0x4800"; break;
+      case StreamStatus::Waiting: colors = "0xFFE0|0x6300"; break;
+      case StreamStatus::Receiving: colors = "0x07E0|0x0200"; break;
+      case StreamStatus::Stopped: break;
+    }
+    if (!sendDisplay(String("CC|45|20|106|16|") + colors + "|1")) return false;
+  }
+  if (!ready || strcmp(s.name,old.name)) {
+    String line = s.sd ? "TX|3|14|106|" : "TX|3|42|106|";
+    if (!sendDisplay(line + s.name + "|0xFFE0|0x0000|2|" + (s.sd ? "354" : "326") + "|16|L|C")) return false;
+  }
   if ((!ready || strcmp(s.title,old.title)) &&
-      !sendDisplay(String("TX|4|12|127|") + s.title + "|0xFFFF|0x0000|2|456|16|L|C")) return false;
+      !sendDisplay(String("TX|4|14|127|") + s.title + "|0xFFFF|0x0000|2|355|16|L|C")) return false;
   for (int i=0; i<3; ++i) {
     if (ready && s.levels[i] == old.levels[i]) continue;
     if (!sendDisplay("TR|" + String(20+i) + "|100|" + String(208+i*30) +
@@ -468,7 +482,6 @@ void serviceSmartDisplay() {
   if (millis()-last < 100) return;
   last = millis();
   int request = viewRequest.exchange(0);
-  static View view = View::Player;
   if (request) view = request == 4 ? View::Stats : request == 5 ? View::Settings : View::Player;
   if (request >= 3) page = {};
   else if (request) openList(request == 2);
@@ -498,10 +511,16 @@ void serviceSmartDisplay() {
     }
     processCommand(cmd);
   }
+  publishSmartDisplay();
+}
+
+void publishSmartDisplay() {
+  if (!configs) return;
   State s{};
   s.view = view;
+  if (view == View::Stats || (!page.open && !sdFilePlayback)) s.buffer = bufferStats();
+  s.stream = streamStatus(s.buffer.buffering);
   if (view == View::Stats) {
-    s.buffer = bufferStats();
     s.stalls = streamStallCount();
     s.kbps = currentBitrateKbps;
   }
